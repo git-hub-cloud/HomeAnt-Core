@@ -21,6 +21,7 @@ user downloads.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -155,6 +156,7 @@ exit (_zip_digest_ok "{zip_path}")
 def run_ps1_helper(tmp_path: Path, zip_path: Path, want: str) -> int:
     if shutil.which("powershell") is None:
         pytest.skip("no powershell on PATH")
+    env = _windows_powershell_env()
     body = extract_function(INSTALL_PS1.read_text(encoding="utf-8"),
                             "function _zip_digest_ok")
     script = tmp_path / "digest.ps1"
@@ -163,9 +165,53 @@ def run_ps1_helper(tmp_path: Path, zip_path: Path, want: str) -> int:
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive",
          "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        capture_output=True, text=True, timeout=180,
+        capture_output=True, text=True, timeout=180, env=env,
     )
     return proc.returncode
+
+
+def _windows_powershell_env() -> dict[str, str]:
+    """Environment for a Windows PowerShell 5.1 child that still has its modules.
+
+    ``powershell.exe`` inherits ``PSModulePath`` verbatim when it is already
+    set, and Windows PowerShell cannot load PowerShell 7 module directories.
+    Started from pwsh 7 — or from pytest, which this session started from pwsh 7
+    — the child therefore has no ``Microsoft.PowerShell.Utility``; measured
+    symptom: ``Get-FileHash`` is not a command name, so ``_zip_digest_ok``
+    answers 2 ("could not check") for *every* input and the 0/1 cases fail
+    against a helper that is perfectly correct.
+
+    A user runs the installer from a normal Windows PowerShell, so the test
+    reproduces that module path instead of the caller's shell.
+    """
+    home = Path.home()
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    env = os.environ.copy()
+    env["PSModulePath"] = ";".join([
+        str(home / "Documents" / "WindowsPowerShell" / "Modules"),
+        str(Path(program_files) / "WindowsPowerShell" / "Modules"),
+        str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules"),
+    ])
+    return env
+
+
+def _filehash_available() -> bool:
+    """Ask the *same* 5.1 child whether it can hash at all.
+
+    An old or stripped-down host without ``Get-FileHash`` legitimately makes the
+    helper answer 2, which would look exactly like the bug this file guards
+    against.  Skip instead of reporting a red the code did not earn.
+    """
+    if shutil.which("powershell") is None:
+        return False
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) "
+         "{ exit 0 } else { exit 2 }"],
+        capture_output=True, timeout=120, env=_windows_powershell_env(),
+    )
+    return proc.returncode == 0
 
 
 @pytest.mark.parametrize("case,want,expected", [
@@ -177,6 +223,8 @@ def run_ps1_helper(tmp_path: Path, zip_path: Path, want: str) -> int:
 ])
 def test_ps1_zip_digest_ok(tmp_path: Path, zip_file: Path,
                            case: str, want: str, expected: int) -> None:
+    if not _filehash_available():
+        pytest.skip("this Windows PowerShell has no Get-FileHash")
     real = digest_of(zip_file)
     want = {"MATCH": real, "UPPER": real.upper(),
             "MISMATCH": ("0" if real[0] != "0" else "1") + real[1:]}.get(want, want)

@@ -5,10 +5,12 @@ play:
     audio file path, or a directory. A path may carry several sources
     separated by '|' or newlines: each one is expanded and appended in the
     order given, so one call queues a whole playlist (parts that resolve to
-    nothing are dropped). Each call rebuilds the queue and starts from its
-    first track (it does not append): a single source is a one-track queue, a
-    directory expands to all its tracks. Playback advances automatically and
-    stops after the last track. Only audio URLs belong here: hand a web page
+    nothing are dropped). Each call APPENDS to the standing queue and starts
+    from its own first track; earlier entries stay queued and are played after
+    this batch when the round laps back, and the queue holds at most 32 tracks
+    (the oldest is dropped past that), so use clear first to start a fresh
+    list. Playback advances automatically and stops after the round. Only audio
+    URLs belong here: hand a web page
     (search, playlist, player, any HTML) to a renderer and it gets markup back
     — the call still returns ok, but nothing plays and nothing errors. When
     given a page URL, resolve the audio link behind it first (its API, or an
@@ -48,10 +50,22 @@ play:
 resume:
   name: Resume a stopped DLNA queue
   description: >-
-    Continue a queue that was stopped by HA or the speaker. Seeks back to the
-    saved pause point (or replays from the head if unavailable). Expires after
-    the queue's idle TTL.
+    Continue a queue that was stopped by HA, the speaker, or this integration's
+    stop. Seeks back to the saved pause point (or replays from the head if
+    unavailable). The queue does not expire on idle time: it lives until clear
+    or the next play. Once the round has finished it is kept too, so resume
+    replays that round from its own first track.
 
-cancel:
+stop:
+  name: Stop the DLNA speaker, keep the queue
+  description: >-
+    Stop playback and KEEP the queue, the way the firmware's dlna.control stop
+    does. Nothing is lost: resume continues from the track and second it
+    stopped at. Use clear instead when the queue itself should go away.
+
+clear:
   name: Stop and clear the DLNA queue
-  description: Stop playback and drop the in-memory queue. No resume after this.
+  description: >-
+    Stop playback and drop the in-memory queue — the only action that wipes a
+    queue (firmware: dlna.control clear). No resume after this; the next play
+    starts a fresh list.

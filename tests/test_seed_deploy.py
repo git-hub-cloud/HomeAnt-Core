@@ -11,15 +11,15 @@ while every line of output reads like success.
 ``_seed_ready`` already guards the vendored side — it asks whether each
 ``vendor/.../custom_components/<domain>`` landed — and the shipped side, which
 ``_deploy_config_files`` copies out of ``config/custom_components``, had no such
-check.  This case holds both halves of that asymmetry: the missing domain must
-be reinstalled, and a *stale* one must still be left alone (overwriting a live
-``.py`` from a matching marker would make every start a rewrite, and a user's
-own edit to a deployed component would be erased on boot).
+check.  This case holds both halves: a missing domain must be reinstalled, and
+an existing one must be brought up to the shipped bytes, because
+``custom_components`` is program space — a release that fixes a component has
+to be able to replace it, or the fix never reaches an installed machine.
 
-The second fact the case pins down is what ``start`` cannot do by design: a
-component whose bytes changed in the tree is not updated while its marker still
-matches.  That is why a source-tree iteration needs the delete (see the repair
-hint the failure prints), and why ``install`` — not ``start`` — owns versions.
+The other fact the case pins down is what the gate still guarantees: while the
+``config/`` fingerprint matches, ``start`` runs no deploy at all, so an
+up-to-date install is not touched.  A release that changes code changes that
+fingerprint, which is precisely how a new version arrives.
 """
 
 from __future__ import annotations
@@ -43,20 +43,24 @@ STALE = b"# an old build of this integration\n"
 def deployed(cli, tmp_path, monkeypatch):
     """A minimal HA_ROOT holding one stale component and a matching marker.
 
-    ``HA_ROOT``, ``_CONFIG_DIR`` and ``SEED_MARKER`` are module-level constants
-    resolved at import; the tests have to redirect all three or the deploy would
-    walk the real ``config/`` and write the user's own ``~/.homeant``.
+    ``HA_ROOT`` and ``SEED_MARKER`` are module-level constants resolved at
+    import; the tests have to redirect both or the deploy would walk the real
+    ``config/`` and write the user's own ``~/.homeant``.  Every shipped domain
+    gets a directory so ``_seed_ready()`` is genuinely satisfied — otherwise the
+    gate would report "not ready" for an unrelated reason and a test that means
+    to check the satisfied branch would measure the deploy branch instead.
     """
     root = tmp_path / "ha"
     cc = root / "custom_components"
     (cc / DOMAIN).mkdir(parents=True)
     (cc / DOMAIN / "__init__.py").write_bytes(STALE)
-    # _seed_ready also asks whether the vendored domains landed; without this
-    # the marker never matches and the case would be measuring the wrong branch.
-    if VENDORED_CC.is_dir():
-        for d in VENDORED_CC.iterdir():
-            if d.is_dir() and not d.name.startswith("_"):
-                (cc / d.name).mkdir(parents=True, exist_ok=True)
+    # _seed_ready also asks whether every domain landed, both the vendored ones
+    # and the config/ ones; without this the marker never matches.
+    for group in (VENDORED_CC, SHIPPED_CC):
+        if group.is_dir():
+            for d in group.iterdir():
+                if d.is_dir() and not d.name.startswith("_"):
+                    (cc / d.name).mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(cli, "HA_ROOT", root)
     monkeypatch.setattr(cli, "SEED_MARKER", root / ".seed-state")
@@ -95,15 +99,62 @@ def test_a_dropped_domain_is_reinstalled_by_start(cli, deployed):
     )
 
 
-def test_a_stale_domain_is_not_rewritten(cli, deployed):
-    """A matching marker means the bytes on disk win — including a user's edit.
+def test_a_stale_domain_is_replaced_by_the_deploy(cli, deployed, monkeypatch):
+    """A component directory is program space: the release owns its bytes.
 
-    This is the half that must NOT change: ``_merge_file`` has no semantics for
-    ``.py``, and a start that rewrote them would erase whatever the user
-    changed.  Updating a component is ``install``'s job, not ``start``'s.
+    ``config/`` splits in two.  YAML/JSON at the root is user configuration and
+    may only be merged; everything under ``config/custom_components`` is code
+    (``.py``, ``manifest.json``, ``translations/*.json``) that a release has to
+    be able to update.  Merging a ``.py`` is impossible and skipping it froze
+    the deployed copy at whatever first landed there, while the fingerprint
+    still recorded the new content — so a shipped fix could never reach the
+    machine running the bug.
     """
+    lines: list[str] = []
+    monkeypatch.setattr(cli, "log", lines.append)
+
+    cli._deploy_config_files()
+
+    shipped = (SHIPPED_CC / DOMAIN / "__init__.py").read_bytes()
+    assert (deployed / "custom_components" / DOMAIN / "__init__.py").read_bytes() == shipped
+    assert f"updated custom_components/{DOMAIN}/__init__.py" in lines, (
+        "the component was replaced but the deploy said nothing about it"
+    )
+
+
+def test_a_code_file_that_already_matches_is_not_touched(cli, deployed, monkeypatch):
+    """Identical bytes are left alone: no rewrite, no log line, no mtime bump.
+
+    A deploy that rewrites every code file on every run would make HA reload
+    components for nothing.
+    """
+    target = deployed / "custom_components" / DOMAIN / "__init__.py"
+    target.write_bytes((SHIPPED_CC / DOMAIN / "__init__.py").read_bytes())
+    before = target.stat().st_mtime_ns
+    lines: list[str] = []
+    monkeypatch.setattr(cli, "log", lines.append)
+
+    cli._deploy_config_files()
+
+    assert target.stat().st_mtime_ns == before, "an identical file was rewritten"
+    assert not any(line.startswith("updated ") for line in lines)
+
+
+def test_a_satisfied_marker_leaves_the_whole_tree_alone(cli, deployed, monkeypatch):
+    """``start`` on an up-to-date install stays a no-op, code included.
+
+    Replacement happens on the deploy path, and a release that changes a code
+    file changes the ``config/`` fingerprint too, so the deploy path is exactly
+    where a new version arrives.  Nothing is rewritten while the marker still
+    matches — otherwise every start would touch the tree and restart HA.
+    """
+    lines: list[str] = []
+    monkeypatch.setattr(cli, "log", lines.append)
+
     cli._ensure_seed()
+
     assert (deployed / "custom_components" / DOMAIN / "__init__.py").read_bytes() == STALE
+    assert not any(line.startswith("updated ") for line in lines)
 
 
 def test_the_gate_and_the_copier_agree_on_the_domain_list(cli, deployed):
@@ -148,11 +199,9 @@ def test_deploy_reports_each_new_domain_without_claiming_a_rewrite(
     source-tree ``--upgrade`` that removed three domains prints exactly one
     ``installed`` line and reads like it lost two integrations.
 
-    The word "installed" is reserved for a domain that was actually created.
-    Where the directory already exists, the deploy only merges YAML/JSON and
-    ``_merge_file`` never rewrites a .py; claiming an install there would
-    promise a component update that did not happen.  Both halves use a fresh
-    HA_ROOT so neither measures a second merge of the same files.
+    The word "installed" stays reserved for a domain that was actually created.
+    An existing domain gets its code files replaced, which is reported as
+    ``updated <path>`` -- calling that an install would hide the rewrite.
     """
     domains = sorted(d.name for d in SHIPPED_CC.iterdir()
                      if d.is_dir() and not d.name.startswith("_"))
@@ -179,6 +228,10 @@ def test_deploy_reports_each_new_domain_without_claiming_a_rewrite(
     cli._deploy_config_files()
     assert any(line.startswith("deploying config →") for line in lines)
     assert not any(line.startswith("installed custom_components/") for line in lines), (
-        "a merge over existing domains reported an install: that claims a .py "
-        "rewrite _merge_file does not perform"
+        "an existing domain was reported as installed: an install means the "
+        "domain was created, a code rewrite is its own line"
     )
+    for name in domains:
+        assert (existing / "custom_components" / name / "__init__.py").is_file(), (
+            f"{name} existed as an empty directory and got no code back"
+        )

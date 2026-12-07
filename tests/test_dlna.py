@@ -108,6 +108,19 @@ def _load_dlna(monkeypatch):
     stub("homeassistant.components.http.auth", async_sign_path=lambda *a, **k: "")
     stub("homeassistant.const", EVENT_HOMEASSISTANT_START="start")
     stub("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
+
+    class _ServiceNotFound(Exception):
+        pass
+
+    class _ServiceNotSupported(Exception):
+        pass
+
+    # The component treats these two as "the renderer cannot stop right now,
+    # i.e. already stopped" (dlna_dmr hides STOP while idle), so they have to be
+    # real classes: a MagicMock in an `except` clause raises TypeError.
+    stub("homeassistant.exceptions",
+         ServiceNotFound=_ServiceNotFound,
+         ServiceNotSupported=_ServiceNotSupported)
     stub("homeassistant.helpers")
     stub("homeassistant.helpers.entity_registry")
 
@@ -277,10 +290,10 @@ def test_single_track_is_a_queue_and_stops_on_wrap(monkeypatch):
            / "__init__.py").read_text(encoding="utf-8")
     play_body = src.split("async def play(call)", 1)[1].split(
         'hass.services.async_register(DOMAIN, "play"', 1)[0]
-    assert "_begin_queue(urls, speaker, queue_ttl)" in play_body
+    assert "_append_and_play(urls, speaker)" in play_body
     assert "play_media" not in play_body
     # play is the only enqueue path now; no second caller builds a queue.
-    assert src.count("await _begin_queue(") == 1
+    assert src.count("await _append_and_play(") == 1
     assert "async def enqueue(" not in src
 
 
@@ -321,20 +334,24 @@ def test_queue_bad_url_skips_after_grace(monkeypatch):
     assert q.observe({"state": "playing", "position": None, "duration": 0}, 7.0) == "next"
 
 
-def test_queue_idle_resume_and_expire(monkeypatch):
-    """External stop -> idle+position; TTL expiry drops; resume seek/head rules."""
+def test_queue_idle_resume_and_no_expiry(monkeypatch):
+    """External stop -> idle+position; no idle deadline; resume seek/head rules."""
     mod = _load_dlna(monkeypatch)
-    q = mod.QueueState(urls=["a.mp3", "b.mp3"], speaker="media_player.x", ttl=600.0)
+    q = mod.QueueState(urls=["a.mp3", "b.mp3"], speaker="media_player.x")
     q.mark_pushed(0.0)
     q.observe({"state": "playing", "position": 42, "duration": 100}, 2.0)
 
     # HA / speaker stops -> idle, pause point captured, resume seek target set
     assert q.observe({"state": "idle", "position": 42, "duration": 100}, 3.0) == "idle"
-    assert q.phase == "idle" and q.paused_pos == 42 and q.idle_since == 3.0
+    assert q.phase == "idle" and q.paused_pos == 42
     assert q.resume_target() == 42.0
 
-    # within ttl -> no expire; spontaneous play becomes new baseline
+    # idle for a very long time -> still nothing, the queue never expires
     assert q.observe({"state": "idle", "position": 42, "duration": 100}, 100.0) == "none"
+    assert q.observe({"state": "idle", "position": 42, "duration": 100},
+                     10_000_000.0) == "none"
+    assert not hasattr(mod.QueueState, "EXPIRE")
+    assert "idle_since" not in mod.QueueState.__dataclass_fields__
 
     # fresh push with no position (or tiny) -> replay from head, no seek
     q.mark_pushed(101.0)
@@ -342,32 +359,147 @@ def test_queue_idle_resume_and_expire(monkeypatch):
     q.paused_pos = 1.0
     assert q.resume_target() is None   # below RESUME_SEEK_MIN
 
-    # idle past ttl -> expire
-    q.phase = "idle"
-    q.idle_since = 0.0
-    assert q.observe({"state": "idle", "position": 42, "duration": 100}, 601.0) == "expire"
+
+def test_queue_append_keeps_older_entries_and_jumps_cursor(monkeypatch):
+    """Firmware ring: a call appends, it does not replace; cursor jumps."""
+    mod = _load_dlna(monkeypatch)
+    assert mod.QUEUE_MAX == 32 and mod.BATCH_MAX == 16
+
+    q = mod.QueueState(urls=[], speaker="media_player.x")
+    first, evicted = q.append(["a.mp3", "b.mp3"])
+    assert (first, evicted) == (0, [])
+    assert q.urls == ["a.mp3", "b.mp3"]
+    q.play_batch(first)
+    q.mark_pushed(0.0)
+    assert q.current == "a.mp3"
+
+    # second caller: 3 more -> 5 in the ring, cursor on the new batch, the
+    # first two are still there (a replace would leave 3 entries)
+    first, evicted = q.append(["c.mp3", "d.mp3", "e.mp3"])
+    assert (first, evicted) == (2, [])
+    q.play_batch(first)
+    q.mark_pushed(1.0)
+    assert q.urls == ["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"]
+    assert q.current == "c.mp3" and q.idx == 2
+
+
+def test_queue_ring_evicts_oldest_and_keeps_the_cursor_on_its_track(monkeypatch):
+    """Measured cap: 32 entries; past that the oldest go, not the newest."""
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=[f"t{i}.mp3" for i in range(30)], speaker="media_player.x")
+    q.idx = 5                                   # playing t5.mp3
+    head, evicted = q.append([f"n{i}.mp3" for i in range(5)])
+    assert head == 27 and evicted == [f"t{i}.mp3" for i in range(3)]
+    assert len(q.urls) == 32
+    assert q.current == "t5.mp3" and q.idx == 2  # same track, shifted index
+    for gone in evicted:                         # really deleted, not just skipped
+        assert gone not in q.urls
+
+    # a batch larger than the ring keeps only its tail, and the head clamps to 0
+    q2 = mod.QueueState(urls=[], speaker="media_player.x")
+    head, evicted = q2.append([f"x{i}.mp3" for i in range(40)])
+    assert len(q2.urls) == 32 and head == 0
+    assert evicted == [f"x{i}.mp3" for i in range(8)]
+    assert q2.urls[0] == "x8.mp3" and q2.urls[-1] == "x39.mp3"
+
+    # chunks above BATCH_MAX behave like consecutive 16-track calls
+    q3 = mod.QueueState(urls=[], speaker="media_player.x")
+    for start in range(0, 20, mod.BATCH_MAX):
+        q3.append([f"y{i}.mp3" for i in range(start, min(start + mod.BATCH_MAX, 20))])
+    assert len(q3.urls) == 20 and q3.urls[15] == "y15.mp3"
+
+
+def test_round_walks_the_whole_ring_from_the_new_batch(monkeypatch):
+    """2 older + 3 new: B1 B2 B3 A1 A2, then stop. Older entries are NOT lost."""
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=[], speaker="media_player.x")
+    q.append(["a1.mp3", "a2.mp3"])
+    q.play_batch(0)
+    q.mark_pushed(0.0)
+    head, _ = q.append(["b1.mp3", "b2.mp3", "b3.mp3"])
+    q.play_batch(head)
+    q.mark_pushed(1.0)
+    assert q.current == "b1.mp3" and q.rstart == 2 and q.played == 1
+
+    order = [q.current]
+    now = 1.0
+    while q.advance(now):
+        now += 1
+        order.append(q.current)
+    # the round is one lap of the ring: past the end it wraps to index 0
+    assert order == ["b1.mp3", "b2.mp3", "b3.mp3", "a1.mp3", "a2.mp3"]
+    assert q.is_last and q.played == 5 and q.idx == 1
+    # the older entries are still there, not consumed
+    assert q.urls == ["a1.mp3", "a2.mp3", "b1.mp3", "b2.mp3", "b3.mp3"]
+
+
+def test_finished_round_is_kept_and_rewinds_to_the_batch_head(monkeypatch):
+    """Round over -> queue stays, resume replays from rstart (not from head)."""
+    from gate_paths import REPO_ROOT
+
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=["a1.mp3", "a2.mp3", "b1.mp3", "b2.mp3", "b3.mp3"],
+                       speaker="media_player.x")
+    q.play_batch(2)
+    q.mark_pushed(0.0)
+    while q.advance(1.0):
+        pass
+    q.finished = True                       # what the poll loop does on STOP
+    # the lap ends on the entry just before the head, i.e. a2.mp3
+    assert q.current == "a2.mp3" and q.played == 5
+
+    q.rewind(10.0)                          # what resume does on a finished round
+    assert q.current == "b1.mp3" and q.idx == 2
+    assert q.played == 1 and q.finished is False and q.phase == "playing"
+    assert len(q.urls) == 5                 # nothing dropped
+
+    src = (REPO_ROOT / "config" / "custom_components" / "homeant_dlna"
+           / "__init__.py").read_text(encoding="utf-8")
+    stop_branch = src.split("action == QueueState.STOP", 1)[1].split(
+        "elif action ==", 1)[0]
+    assert "q.finished = True" in stop_branch
+    assert "queue = None" not in stop_branch       # the ring is kept
+    assert "if q.finished:" in src and "q.rewind(now)" in src
 
 
 def test_queue_scripts_and_services_registered(monkeypatch):
-    """D27: play/resume/cancel services + the two MCP scripts; no enqueue."""
+    """play/resume/stop/clear services + four MCP scripts; no enqueue.
+
+    The names mirror the firmware's dlna.control action set: ``stop`` keeps the
+    queue, ``clear`` is the only action that wipes it.  There is deliberately
+    no ``cancel`` alias — two names for one behavior is what let callers think
+    a stop had thrown the queue away.
+    """
     from gate_paths import REPO_ROOT
 
     mod = _load_dlna(monkeypatch)
     src = (REPO_ROOT / "config" / "custom_components" / "homeant_dlna"
            / "__init__.py").read_text(encoding="utf-8")
-    for svc in ("play", "resume", "cancel"):
+    for svc in ("play", "resume", "stop", "clear"):
         assert f'"{svc}"' in src
+    assert '"cancel"' not in src and "CANCEL_SCRIPT_ALIAS" not in src
     assert '"enqueue"' not in src
     assert not hasattr(mod, "ENQUEUE_SCRIPT_ALIAS")
     assert mod.RESUME_SCRIPT_ALIAS == "HomeAntDLNAResume"
-    assert mod.CANCEL_SCRIPT_ALIAS == "HomeAntDLNACancel"
+    assert mod.STOP_SCRIPT_ALIAS == "HomeAntDLNAStop"
+    assert mod.CLEAR_SCRIPT_ALIAS == "HomeAntDLNClear"
     scripts = (REPO_ROOT / "config" / "scripts.yaml").read_text(encoding="utf-8")
     assert "alias: HomeAntDLNAPlay" in scripts
     assert "alias: HomeAntDLNAResume" in scripts
-    assert "alias: HomeAntDLNACancel" in scripts
+    assert "alias: HomeAntDLNAStop" in scripts
+    assert "alias: HomeAntDLNClear" in scripts
+    assert "HomeAntDLNACancel" not in scripts
     assert "alias: HomeAntDLNAEnqueue" not in scripts
     assert "multiple: true" not in scripts  # no string[] field in the MCP schema
-    assert "queue_ttl" in src           # configurable TTL (10 min default)
+    # No time-based expiry anywhere: the queue lives until clear or a new play.
+    assert "queue_ttl" not in src
+    assert "DEFAULT_QUEUE_TTL" not in src and "QUEUE_TTL_" not in src
+    assert "SIGN_TTL = timedelta(days=3650)" in src
+    services = (REPO_ROOT / "config" / "custom_components" / "homeant_dlna"
+                / "services.yaml").read_text(encoding="utf-8")
+    for text in (src, scripts, services):
+        assert "idle TTL" not in text and "空闲时限" not in text
+        assert '"expired"' not in text and "expired /" not in text
 
 
 def test_secs_left_anchors_position_to_capture_time(monkeypatch):
@@ -642,3 +774,160 @@ def test_discover_sets_the_only_renderer_as_default(cli, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "only one renderer — set default to media_player.living_room" in out
     assert calls and calls[0][2] == "media_player.living_room"
+
+# ── preflight gate + start..start-1 round (2026-12-07) ─────────────────────
+
+def test_probe_verdict_follows_the_firmware_rule(monkeypatch):
+    """2xx pushable, 3xx only if the target IS media, 4xx dead, 5xx unknown."""
+    mod = _load_dlna(monkeypatch)
+    assert mod.probe_verdict(200, None) is False
+    assert mod.probe_verdict(206, None) is False
+    assert mod.probe_verdict(302, "http://x.test/song.mp3") is False
+    assert mod.probe_verdict(302, "http://music.163.com/404") is True
+    assert mod.probe_verdict(302, None) is True
+    assert mod.probe_verdict(404, None) is True
+    assert mod.probe_verdict(403, None) is True
+    # a transient answer must never be able to block a play
+    assert mod.probe_verdict(500, None) is None
+    assert mod.probe_verdict(503, None) is None
+
+
+def test_local_path_is_never_probed(monkeypatch):
+    """HA-signed local files are served by HA itself: no probe, no round trip."""
+    import asyncio
+
+    mod = _load_dlna(monkeypatch)
+    hass = object()
+    assert asyncio.run(mod._probe(hass, "/music/a.mp3")) is None
+
+
+def test_round_is_start_to_start_minus_one(monkeypatch):
+    """A round is a position, not a counter: from ``rstart`` round to it again."""
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=["u0", "u1", "u2", "u3", "u4"], speaker="s")
+    q.play_batch(2)
+    seen = []
+    now = 0.0
+    while True:
+        seen.append(q.current)
+        if q.is_last:
+            break
+        assert q.advance(now) is True
+        now += 1.0
+    assert seen == ["u2", "u3", "u4", "u0", "u1"]
+
+
+def test_single_entry_round_is_one_track(monkeypatch):
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=["only"], speaker="s")
+    q.play_batch(0)
+    assert q.is_last is True
+    assert q.advance(0.0) is False
+
+
+def test_eviction_shifts_the_round_head(monkeypatch):
+    """Evicting the oldest entries moves ``rstart`` with them, not just ``idx``."""
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(
+        urls=[f"u{i}" for i in range(mod.QUEUE_MAX)], speaker="s"
+    )
+    q.play_batch(30)
+    head, evicted = q.append(["n1", "n2", "n3"])
+    assert len(evicted) == 3
+    assert head == mod.QUEUE_MAX - 3
+    assert q.rstart == 27 and q.idx == 27
+
+
+# ── silence needle (mute.wav served from memory) ───────────────────────────
+
+def test_mute_wav_is_one_second_of_mono_pcm(monkeypatch):
+    """The needle has to BE a playable file: the renderer must open it.
+
+    Firmware parity (``dlna_player.c:639-676``): an empty CurrentURI parks the
+    renderer in TRANSITIONING, so the mute has to be a real, valid WAV -- not
+    silence delivered some other way.
+    """
+    import io
+    import wave
+
+    mod = _load_dlna(monkeypatch)
+    body = mod.mute_wav_bytes()
+    assert body[:4] == b"RIFF" and body[8:12] == b"WAVE"
+    with wave.open(io.BytesIO(body), "rb") as w:
+        assert w.getnchannels() == 1
+        assert w.getsampwidth() == 2
+        assert w.getframerate() == mod.MUTE_RATE
+        assert w.getnframes() == int(mod.MUTE_RATE * mod.MUTE_SECONDS)
+        assert w.readframes(w.getnframes()) == b"\x00" * (w.getnframes() * 2)
+
+
+def test_mute_wav_is_built_once(monkeypatch):
+    """Cached, not regenerated per request: it is a constant."""
+    mod = _load_dlna(monkeypatch)
+    assert mod.mute_wav_bytes() is mod.mute_wav_bytes()
+
+
+def test_parse_range_answers_the_forms_renderers_send(monkeypatch):
+    """DLNA opens audio with ``bytes=0-``; some give up on a plain 200.
+
+    Only a single range is honoured -- everything else falls back to the whole
+    body, which every renderer still accepts.
+    """
+    mod = _load_dlna(monkeypatch)
+    size = 16044
+    assert mod.parse_range("bytes=0-", size) == (0, size - 1)
+    assert mod.parse_range("bytes=100-199", size) == (100, 199)
+    assert mod.parse_range("bytes=16000-", size) == (16000, size - 1)
+    assert mod.parse_range("bytes=-44", size) == (size - 44, size - 1)
+    # Out of bounds end is clamped, an out of bounds start is not honoured.
+    assert mod.parse_range("bytes=0-999999", size) == (0, size - 1)
+    assert mod.parse_range(f"bytes={size}-", size) is None
+    assert mod.parse_range("bytes=200-100", size) is None
+    assert mod.parse_range("bytes=0-1,5-9", size) is None
+    assert mod.parse_range("items=0-1", size) is None
+    assert mod.parse_range(None, size) is None
+    assert mod.parse_range("bytes=-0", size) is None
+
+
+def test_wav_headers_carry_content_range_only_for_a_partial_body(monkeypatch):
+    mod = _load_dlna(monkeypatch)
+    whole = mod.wav_headers(16044)
+    assert whole["Content-Type"] == "audio/wav"
+    assert whole["Accept-Ranges"] == "bytes"
+    assert "Content-Range" not in whole
+    part = mod.wav_headers(16044, (0, 99))
+    assert part["Content-Range"] == "bytes 0-99/16044"
+
+
+def test_needs_mute_keys_on_never_having_played(monkeypatch):
+    """The needle is for a URI that never produced a duration, nothing else.
+
+    A Stop over a URI the renderer never fetched leaves it retrying (indicator
+    stays lit); a track that did play stops with a bare Stop, and paying 1.8 s
+    for the needle on every pause would be pointless.
+    """
+    mod = _load_dlna(monkeypatch)
+    assert mod.needs_mute(None) is False
+
+    q = mod.QueueState(urls=["u1", "u2"], speaker="s")
+    q.mark_pushed(0.0)
+    assert mod.needs_mute(q) is True          # pushed, nothing played yet
+
+    q.observe({"state": "playing", "position": 0.0, "duration": 180.0}, 1.0)
+    assert q.live_dur == 180.0
+    assert mod.needs_mute(q) is False         # a real duration -> plain Stop
+
+    q.mark_pushed(2.0)                        # next track: forget the old one
+    assert q.live_dur == 0.0
+    assert mod.needs_mute(q) is True
+
+
+def test_live_dur_keeps_the_longest_reading(monkeypatch):
+    """The renderer reports a shrinking duration while transcoding; keep the max."""
+    mod = _load_dlna(monkeypatch)
+    q = mod.QueueState(urls=["u1"], speaker="s")
+    q.mark_pushed(0.0)
+    q.observe({"state": "playing", "position": 0.0, "duration": 30.0}, 1.0)
+    q.observe({"state": "playing", "position": 5.0, "duration": 25.0}, 6.0)
+    assert q.live_dur == 30.0
+

@@ -195,8 +195,12 @@ homeant_dlna_play:
       ① http(s) 网络流/文件地址（音箱须能访问，不能是 127.0.0.1/localhost）；
       ② 本地音频文件的绝对路径（不复制，HA 签名后供音箱拉取）；
       ③ 本地文件夹绝对路径（整个目录展开成队列连播；不指定路径时用默认音乐目录）。
-    单曲和多曲走同一条队列：每次 play 重建队列并从第一首开始（不追加），
-    播完自动切下一首，末首后停止并清空队列。参数 mode 只在 source 是文件夹时生效：
+    单曲和多曲走同一条队列：每次 play 追加到现有队列（不覆盖），播放游标跳到
+    本批第一首开始播，这一轮从新批头把环走满一圈——之前排入的歌会在新批播完
+    之后接着播，直到起点前一条才停。队列上限 32 首，超出淘汰最旧的一条。
+    想换一张全新歌单，先调 HomeAntDLNClear 清空再 play。
+    播完自动切下一首，一轮结束后停止（队列保留，可 HomeAntDLNAResume 重播）。
+    参数 mode 只在 source 是文件夹时生效：
     sequential=按文件名顺序连播，random=随机顺序连播。单文件或 http(s) 时 mode 无意义。
     ⚡ 多首连播：path 可用换行或 | 分隔多个来源（http 地址 / 本地文件 / 文件夹可混排），
     一次调用就排入整条队列，无需逐首调用；解析不出音频的条目会被自动跳过，
@@ -282,10 +286,12 @@ homeant_dlna_resume:
   # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNAResume（组件 expose 靠它）。
   alias: HomeAntDLNAResume
   description: |
-    续播被停止（HA 或音箱主动停止）的 DLNA 连播队列：跳回暂停时的秒数继续
-    播放；定位失败则从当前曲目开头播放。超过空闲时限（ttl）队列已清空时返回
-    expired，需重新调用 HomeAntDLNAPlay 排入。
-    返回 {"result": {status, message}}：ok / playing / no_queue / expired / error。
+    续播被停止（HA、音箱或 HomeAntDLNAStop 主动停止）的 DLNA 连播队列：跳回
+    暂停时的秒数继续播放；定位失败则从当前曲目开头播放。队列不按空闲时长
+    过期，只有在 HomeAntDLNClear 或下一次 HomeAntDLNAPlay 覆盖游标后才不可续播；
+    一轮播完后队列仍保留，此时 resume 会从本批第一首把这一轮重新播一遍。
+    队列本来就没有时返回 no_queue。
+    返回 {"result": {status, message}}：ok / playing / no_queue / error。
   icon: mdi:playlist-play
   mode: single
   sequence:
@@ -298,22 +304,44 @@ homeant_dlna_resume:
     - stop: "DLNA 续播已处理"
       response_variable: result
 
-homeant_dlna_cancel:
-  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNACancel（组件 expose 靠它）。
-  alias: HomeAntDLNACancel
+homeant_dlna_stop:
+  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNAStop（组件 expose 靠它）。
+  alias: HomeAntDLNAStop
   description: |
-    停止播放并清空 DLNA 队列，用户说「停」「别放了」「关掉音乐」时用这个。
-    停止后队列即丢弃，不能再 HomeAntDLNAResume，要听重新 HomeAntDLNAPlay 排入。
-    队列本来就是空的时候返回 no_queue，不算失败。
+    停止播放但保留 DLNA 连播队列，用户说「暂停」「先停一下」时用这个。
+    队列不清空：之后 HomeAntDLNAResume 会从停止的那首、那个秒数继续。
+    真正要丢掉队列（用户说「别放了」「关掉音乐」「换一张歌单」）用 HomeAntDLNClear。
+    队列本来就是空的时候返回 no_queue，对音箱的停止照样会发，不算失败。
     返回 {"result": {status, message}}：ok / no_queue / error。
-  icon: mdi:stop
+  icon: mdi:pause
   mode: single
   sequence:
-    - service: homeant_dlna.cancel
+    - service: homeant_dlna.stop
       response_variable: dlna_result
     - variables:
         result:
           status: "{{ dlna_result.status }}"
           message: "{{ dlna_result.message }}"
     - stop: "DLNA 停止已处理"
+      response_variable: result
+
+homeant_dlna_clear:
+  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNClear（组件 expose 靠它）。
+  alias: HomeAntDLNClear
+  description: |
+    停止播放并清空 DLNA 队列，用户说「停」「别放了」「关掉音乐」时用这个。
+    这是唯一会丢弃队列的动作；清空后不能再 HomeAntDLNAResume，要听重新
+    HomeAntDLNAPlay 排入。只想暂停、稍后还要续播的用 HomeAntDLNAStop。
+    队列本来就是空的时候返回 no_queue，不算失败。
+    返回 {"result": {status, message}}：ok / no_queue / error。
+  icon: mdi:stop
+  mode: single
+  sequence:
+    - service: homeant_dlna.clear
+      response_variable: dlna_result
+    - variables:
+        result:
+          status: "{{ dlna_result.status }}"
+          message: "{{ dlna_result.message }}"
+    - stop: "DLNA 清空已处理"
       response_variable: result

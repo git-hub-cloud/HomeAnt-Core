@@ -3720,23 +3720,59 @@ def _sync_storage_entries(tpl: dict, cur: dict) -> bool:
     return True
 
 
+def _replace_code_file(tpl_path: Path, dst_path: Path) -> bool:
+    """Overwrite one *program* file when its bytes differ; True when written.
+
+    ``config/`` holds two different things and they need opposite treatment:
+
+      - YAML/JSON at the root (``configuration.yaml``, ``scripts.yaml``,
+        ``.storage/*``) is user configuration — the user may edit it, so a
+        release may only add keys (``_merge_file``).
+      - ``config/custom_components/**`` is program code the release owns (``.py``,
+        ``manifest.json``, ``translations/*.json``, ``brand/``).  It cannot be
+        merged, and skipping it is not a neutral choice: the entry kept whatever
+        version first landed there, the fingerprint below still recorded the new
+        content, and every later release ran "already up to date" -- a component
+        fix could never reach the machine that was running the bug.
+
+    Identical bytes are left untouched so a no-op deploy does not bump mtimes
+    and trigger a component reload.
+    """
+    import shutil as _shutil
+
+    try:
+        if dst_path.read_bytes() == tpl_path.read_bytes():
+            return False
+    except OSError:
+        pass
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    _shutil.copy2(tpl_path, dst_path)
+    return True
+
+
 def _deploy_config_files() -> None:
-    """Walk config/ dir, copy or merge each file into HA_ROOT.
+    """Walk config/ dir, copy, replace or merge each file into HA_ROOT.
 
     Rules per file:
-      - dst missing  → copy template
-      - dst exists   → _merge_file (add missing keys; HA storage entries synced)
+      - dst missing            → copy template (both halves)
+      - dst exists, code       → _replace_code_file (release owns the bytes)
+      - dst exists, config     → _merge_file (add missing keys; storage synced)
+
+    "Code" means anything under ``config/custom_components/`` — see
+    ``_replace_code_file`` for why the split is by directory rather than by
+    suffix: a component's ``translations/*.json`` is program data even though
+    it is JSON, while ``.storage/core.config`` is user state even though it
+    lives under a directory that looks like code.
     """
     import shutil as _shutil
 
     if not _CONFIG_DIR.exists():
         return
 
-    # Snapshot which domains are missing *before* copying.  A domain that is
-    # already there is only merged -- _merge_file never rewrites a .py -- so
-    # reporting it as "installed" would claim an update that did not happen.
-    # This uses the same is_dir() test as _seed_ready(); a redeploy removes the
-    # domains first, which is when all of them are genuinely new.
+    # Snapshot which domains are missing *before* copying: the word "installed"
+    # is reserved for a domain that was actually created.  A domain that is
+    # already there gets its code files replaced (and is reported as "updated"
+    # per file), never as an install.
     cc_src = _CONFIG_DIR / "custom_components"
     cc_dst = HA_ROOT / "custom_components"
     new_domains = []
@@ -3749,14 +3785,16 @@ def _deploy_config_files() -> None:
     # config/runtime/ is not HA configuration: it holds the Windows importer shim
     # that hass loads through PYTHONPATH=<program tree>/config/runtime, so a copy
     # under HA_ROOT would never be read.  It would also go stale forever, because
-    # _merge_file never rewrites a .py -- the deployed copy had
-    # already diverged from the tree it is supposed to mirror.
+    # only files under custom_components/ are replaced.
     runtime_dir = _CONFIG_DIR / "runtime"
+    updated: list[str] = []
 
     for tpl in _CONFIG_DIR.rglob("*"):
         if not tpl.is_file():
             continue
         if runtime_dir in tpl.parents:
+            continue
+        if "__pycache__" in tpl.parts or tpl.suffix == ".pyc":
             continue
 
         rel = tpl.relative_to(_CONFIG_DIR)
@@ -3765,6 +3803,9 @@ def _deploy_config_files() -> None:
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             _shutil.copy(tpl, dst)
+        elif rel.parts and rel.parts[0] == "custom_components":
+            if _replace_code_file(tpl, dst):
+                updated.append(rel.as_posix())
         else:
             _merge_file(tpl, dst)
 
@@ -3778,6 +3819,10 @@ def _deploy_config_files() -> None:
             _write_seed_keys(tpl, dst)
 
     log(f"deploying config → {_home_tilde(HA_ROOT)}")
+    # One line per replaced program file, so a release that fixes a component
+    # shows what actually changed instead of a silent success.
+    for rel_posix in updated:
+        log(f"updated {rel_posix}")
     # _install_custom_components() reports one line per vendored domain; mirror
     # that here so a redeploy that removed three domains shows three coming back
     # instead of one.
