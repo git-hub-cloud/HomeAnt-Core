@@ -875,6 +875,43 @@ function main() {
     _info "dependencies installed"
 
     # ============================================================
+    # homeant.exe - the only Windows entry point
+    # ============================================================
+    # uv writes console scripts into .venv\Scripts and offers no way to aim them
+    # somewhere else, so the copy to the repository root is ours to make.  It
+    # belongs *after* uv sync: sync rebuilds the launcher package every time,
+    # which is why homeant-launcher is a declared dependency rather than a
+    # one-off `uv pip install -e` (an exact sync would prune that and leave a
+    # root exe that dies on ImportError the moment it is run).
+    #
+    # PATHEXT resolves .EXE before .CMD, so with this file at the root a bare
+    # `homeant` never reaches a batch file - and cmd.exe's "Terminate batch job
+    # (Y/N)?" prompt, which no child process can suppress, never appears.
+    #
+    # Checked by existence, not by running `homeant status`: install has just
+    # stopped hass, so a status probe would fail for the wrong reason and turn a
+    # good install into a red one.  A missing file is unambiguous; a launcher
+    # that exists but cannot import shows up on the first real command.
+    $launcherExe = Join-Path $RepoRoot '.venv\Scripts\homeant.exe'
+    if (-not (Test-Path -LiteralPath $launcherExe)) {
+        # uv sync only builds a console script when the package itself is
+        # (re)installed.  On an upgrade where the launcher version did not
+        # change it just says "Checked N packages", so a deleted .exe would stay
+        # deleted - and with homeant.cmd gone there would be no entry point at
+        # all.  Force the one package that owns the entry point.
+        & $uvCmd pip install --python (Join-Path $RepoRoot '.venv\Scripts\python.exe') --reinstall -e (Join-Path $RepoRoot 'tools\launcher')
+        if ($LASTEXITCODE -ne 0) { _fatal "could not reinstall the homeant launcher" }
+    }
+    if (-not (Test-Path -LiteralPath $launcherExe)) {
+        _fatal "uv sync did not produce .venv\Scripts\homeant.exe - the homeant-launcher package is missing from the venv"
+    }
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $RepoRoot 'homeant.exe') -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'homeant.exe'))) {
+        _fatal "could not place homeant.exe at $RepoRoot - no Windows entry point would remain"
+    }
+    _info "homeant.exe ready"
+
+    # ============================================================
     # replace the integrations this release ships
     # ============================================================
     # Install is the step that owns versions, so it drops the seed marker and

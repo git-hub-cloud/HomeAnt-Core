@@ -899,6 +899,20 @@ def _no_console_flags() -> int:
     return subprocess.CREATE_NO_WINDOW
 
 
+def _own_group_flags() -> int:
+    """Windows: give hass a process group of its own; 0 on POSIX.
+
+    A console Ctrl+C (and GenerateConsoleCtrlEvent) is broadcast to every
+    process attached to that console.  hass has no signal handler of its own on
+    Windows — ProactorEventLoop cannot bind SIGTERM/SIGINT, which is the
+    "Could not bind to SIGTERM" warning at every start — so the broadcast would
+    end it outright, before the wrapper could ask for a shutdown.  Its own group
+    keeps the console event from reaching it; the wrapper stays the single
+    owner of "how this home stops".
+    """
+    return subprocess.CREATE_NEW_PROCESS_GROUP if IS_WIN else 0
+
+
 _WIN_JOBS: dict[str, object] = {}
 
 
@@ -5108,40 +5122,39 @@ def _run_foreground() -> int:
     # tree when it stops this process.
     try:
         child = subprocess.Popen(
-            cmd, env=_hass_child_env(), creationflags=_no_console_flags())
+            cmd, env=_hass_child_env(),
+            creationflags=_no_console_flags() | _own_group_flags())
     except OSError as e:
         log_state("FAIL", f"cannot start hass — {e}")
         return 1
 
     log(f"foreground: hass PID {child.pid} — send SIGTERM here to stop it")
 
-    forward = {"signum": 0, "at": 0.0, "killed": False}
+    forward = {"signum": 0, "at": 0.0, "killed": False, "asked": False}
 
     def _on_signal(signum, _frame) -> None:
-        """Forward the first stop signal; ignore the rest.
+        """Record the first stop request; the wait loop does the stopping.
 
-        A second Ctrl+C must not shorten hass's flush window — .storage is being
-        rewritten at that moment, and `homeant stop` would have waited the full
-        STOP_WAIT_SEC for exactly this reason.
+        A handler runs on the main thread between bytecodes, so it stays free
+        of I/O: it only latches the first signum.  A second Ctrl+C must not
+        shorten hass's flush window — `homeant stop` waits the full
+        STOP_WAIT_SEC for exactly this reason — so repeated signals return here.
         """
         if forward["signum"]:
             return
         forward["signum"] = signum
         forward["at"] = time.monotonic()
         log("foreground: stopping hass ...")
-        try:
-            if IS_WIN:
-                # Windows hass has no console to receive Ctrl+C and no signal to
-                # catch, so TerminateProcess is the only stop there is — the
-                # same conclusion _stop_pid reached for /F.
-                child.kill()
-            else:
-                child.send_signal(signal.SIGTERM)
-        except OSError:
-            pass        # already gone; wait() below reports how it went
 
     saved: dict = {}
-    for name in ("SIGTERM", "SIGINT"):
+    stop_signals = ["SIGTERM", "SIGINT"]
+    if IS_WIN:
+        # Ctrl+Break is the one console event Windows lets a hidden/background
+        # process receive by group id (Ctrl+C is broadcast to the whole
+        # console).  Treating it as a stop request makes Ctrl+Break behave like
+        # Ctrl+C instead of killing the wrapper outright.
+        stop_signals.append("SIGBREAK")
+    for name in stop_signals:
         sig = getattr(signal, name, None)
         if sig is None:
             continue
@@ -5156,7 +5169,17 @@ def _run_foreground() -> int:
                 rc = child.wait(timeout=1.0)
                 break
             except subprocess.TimeoutExpired:
-                if (forward["signum"] and not forward["killed"]
+                if forward["signum"] and not forward["asked"]:
+                    # Same two-stage stop `homeant.py stop` uses: ask the core
+                    # over HTTP first (on Windows hass has no console and no
+                    # signal handler, so a signal cannot reach it) and force the
+                    # tree only when that is refused or times out.  On POSIX
+                    # _stop_pid SIGTERMs the pid, then SIGKILLs after the wait.
+                    forward["asked"] = True
+                    if not _stop_pid(child.pid):
+                        log("foreground: hass is still running after the stop "
+                            "attempt — leaving the verdict to the supervisor")
+                elif (forward["signum"] and not forward["killed"]
                         and time.monotonic() - forward["at"] > STOP_WAIT_SEC):
                     forward["killed"] = True
                     log(f"foreground: hass ignored the stop signal for {STOP_WAIT_SEC}s — killing it")
@@ -7960,7 +7983,8 @@ def _mqtt_ensure_running(replace: bool = False) -> str:
         child = subprocess.Popen(
             cmd, cwd=str(HA_ROOT), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, creationflags=_no_console_flags(),
+            start_new_session=True,
+            creationflags=_no_console_flags() | _own_group_flags(),
             env=_broker_child_env())
     except OSError as e:
         log_state("FAIL", f"cannot start the MQTT broker — {e}")

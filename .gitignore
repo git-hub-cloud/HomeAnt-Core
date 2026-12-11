@@ -34,3 +34,10 @@ desktop.ini
 # live user config: created from homeant.cfg.default on the first start.
 # Only the template is tracked; a live file holds passwords and per-machine paths.
 homeant.cfg
+
+# Built artifact: the console-script launcher (tools/launcher) is installed into
+# .venv/Scripts and copied here so PATHEXT resolves a bare `homeant` to a real
+# .exe before it ever reaches homeant.cmd.  Regenerate, never track.
+homeant.exe
+tools/launcher/build/
+tools/launcher/*.egg-info/

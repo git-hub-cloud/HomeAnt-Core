@@ -1,0 +1,18 @@
+[project]
+name = "homeant-launcher"
+version = "0.1.5"
+description = "Console entry point for HomeAnt — a real homeant.exe, no batch hop"
+
+[project.scripts]
+homeant = "homeant_launcher:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Single-module wheel.  Without this hatchling looks for a *package* named
+# homeant_launcher/ and finds only this file, so the build fails with
+# "Unable to determine which files to ship".  Listing it by name also keeps
+# anything later dropped into tools/launcher/ out of the wheel.
+[tool.hatch.build.targets.wheel]
+only-include = ["homeant_launcher.py"]

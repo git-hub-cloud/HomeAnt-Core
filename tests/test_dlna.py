@@ -106,7 +106,8 @@ def _load_dlna(monkeypatch):
     stub("homeassistant.components")
     stub("homeassistant.components.http", HomeAssistantView=View)
     stub("homeassistant.components.http.auth", async_sign_path=lambda *a, **k: "")
-    stub("homeassistant.const", EVENT_HOMEASSISTANT_START="start")
+    stub("homeassistant.const", EVENT_HOMEASSISTANT_START="start",
+         EVENT_HOMEASSISTANT_STOP="stop")
     stub("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
 
     class _ServiceNotFound(Exception):

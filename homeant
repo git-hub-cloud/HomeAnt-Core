@@ -13,6 +13,6 @@ done
 printf '[homeant] ERROR: no venv interpreter in .venv/bin or .venv/Scripts\n' >&2
 printf '[homeant] fix: run uv sync in %s\n' "$SELF_DIR" >&2
 if [ -n "${WINDIR:-}" ]; then
-  printf '[homeant] then use the native entry: .\\homeant.cmd %s\n' "$*" >&2
+  printf '[homeant] then use the native entry: .\\homeant.exe %s\n' "$*" >&2
 fi
 exit 1

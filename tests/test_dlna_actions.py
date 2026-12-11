@@ -330,3 +330,179 @@ def test_every_dlna_action_has_an_mcp_script(monkeypatch, tmp_path):
         "STOP_SCRIPT_ALIAS", "CLEAR_SCRIPT_ALIAS",
     ):
         assert const in expose, f"{const} is not exposed to the assistant"
+
+
+# ── resume seek-back (firmware parity, dlna_player.c:1301-1330) ────────────
+
+class _ResumeSpeaker(_Speaker):
+    """A renderer whose Play can leave the stream frozen at the seek position.
+
+    ``freeze_on_seek`` reproduces the 2026-12-11 failure: Seek is answered and
+    RelTime never moves again.  Without it, a seek just repositions the clock,
+    which is what a healthy renderer does.
+    """
+
+    def __init__(self, entity_id, clock) -> None:
+        super().__init__(entity_id, clock)
+        self.seeks: list[float] = []
+        self.freeze_on_seek = False
+        self.frozen: float | None = None
+
+    def play(self, url, duration, now) -> None:
+        super().play(url, duration, now)
+        self.frozen = None
+
+    def seek(self, target: float, now: float) -> None:
+        self.seeks.append(target)
+        if self.playing is None:
+            return
+        url, _start, duration = self.playing
+        self.playing = (url, now - target, duration)
+        if self.freeze_on_seek:
+            self.frozen = target
+
+    def snapshot(self):
+        state = super().snapshot()
+        if self.frozen is not None:
+            state.attributes["media_position"] = self.frozen
+        return state
+
+
+def _prepare_resume(monkeypatch, tmp_path, freeze_on_seek: bool):
+    """Set up a queue that was stopped externally at ~2.4 s of a 3 s track."""
+    mod = _load_dlna(monkeypatch)
+    globals_ = mod.QueueState.observe.__globals__
+    for name, value in {
+        "POLL_INTERVAL": 0.05,
+        "TAIL_POLL_INTERVAL": 0.02,
+        "END_MARGIN": 0.05,
+        "RESUME_SEEK_MIN": 2.0,
+        "RESUME_SEEKABLE_TIMEOUT": 1.5,
+        "RESUME_ADVANCE_WATCH": 1.5,
+        "RESUME_ADVANCE_MIN": 0.2,
+        "_route_source_ip": lambda: "127.0.0.1",
+        "async_sign_path": lambda hass, path, ttl, **kw: path,
+    }.items():
+        monkeypatch.setitem(globals_, name, value)
+
+    clock = _Clock()
+    speaker = _ResumeSpeaker("media_player.ring", clock)
+    speaker.freeze_on_seek = freeze_on_seek
+    hass = _Hass(speaker)
+
+    path = tmp_path / "a1.wav"
+    _make_wav(path, 3.0)
+
+    from pathlib import Path
+    from urllib.parse import urlparse
+
+    async def play_media(call):
+        token = urlparse(call.data["media_content_id"]).path.rsplit("/", 1)[-1]
+        target = Path(mod.decode_path(token))
+        speaker.play(target.stem, _wav_seconds(target), clock.time())
+
+    async def media_seek(call):
+        speaker.seek(float(call.data["seek_position"]), clock.time())
+
+    async def noop(call):
+        return None
+
+    hass.services.handlers[("media_player", "play_media")] = play_media
+    hass.services.handlers[("media_player", "media_seek")] = media_seek
+    hass.services.handlers[("media_player", "media_stop")] = noop
+    hass.services.handlers[("homeassistant", "update_entity")] = noop
+
+    return mod, hass, speaker, path
+
+
+def test_resume_rebuilds_the_session_then_seeks_back(monkeypatch, tmp_path):
+    """Resume must not just Play: it rebuilds the URI and seeks once seekable."""
+    import contextlib
+
+    mod, hass, speaker, path = _prepare_resume(monkeypatch, tmp_path, False)
+
+    async def run():
+        assert await mod.async_setup(hass, {}) is True
+        await hass.services.async_call(
+            "homeant_dlna", "play",
+            {"path": str(path), "speaker": speaker.entity_id})
+        await asyncio.sleep(2.4)          # ~2.4 s into a 3 s track
+        speaker.stop()                    # the S12 went quiet by itself
+        await asyncio.sleep(0.2)
+        pushes_before = len(speaker.pushes)
+        resumed = await hass.services.async_call("homeant_dlna", "resume", {})
+        for task in hass.tasks:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        return pushes_before, resumed
+
+    pushes_before, resumed = asyncio.run(run())
+    assert resumed["status"] == "ok", resumed
+    assert "续播" in resumed["message"], resumed
+    # Session rebuilt from the same URI before the seek (firmware: soap_set_uri).
+    assert len(speaker.pushes) == pushes_before + 1, speaker.pushes
+    assert speaker.pushes[-1] == "a1", speaker.pushes
+    assert len(speaker.seeks) == 1, speaker.seeks
+    assert speaker.seeks[0] >= 2.0, speaker.seeks
+
+
+def test_resume_falls_back_to_head_when_reltime_stays_frozen(monkeypatch, tmp_path):
+    """A seek the renderer accepts without moving RelTime must not silence it."""
+    import contextlib
+
+    mod, hass, speaker, path = _prepare_resume(monkeypatch, tmp_path, True)
+
+    async def run():
+        assert await mod.async_setup(hass, {}) is True
+        await hass.services.async_call(
+            "homeant_dlna", "play",
+            {"path": str(path), "speaker": speaker.entity_id})
+        await asyncio.sleep(2.4)
+        speaker.stop()
+        await asyncio.sleep(0.2)
+        resumed = await hass.services.async_call("homeant_dlna", "resume", {})
+        for task in hass.tasks:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        return resumed
+
+    resumed = asyncio.run(run())
+    assert resumed["status"] == "ok", resumed
+    assert "开头" in resumed["message"], resumed
+    # The fallback is a fresh push from the head, which clears the freeze.
+    assert speaker.pushes[-1] == "a1", speaker.pushes
+    assert speaker.frozen is None, "fallback push must restart the stream"
+
+
+# ── shutdown hook ──────────────────────────────────────────────────────────
+
+def test_shutdown_stops_the_speaker(monkeypatch, tmp_path):
+    """A DLNA push outlives its controller, so Core must stop it on the way out.
+
+    Measured 2026-12-11: with the whole Core down the S12 was still PLAYING and
+    looping the same URL, because the renderer fetches the stream itself and
+    never reports STOPPED for a single URI.
+    """
+    mod, hass, speaker, wavs = _prepare(monkeypatch, tmp_path)
+    listeners: dict[str, object] = {}
+    hass.bus = types.SimpleNamespace(
+        async_listen_once=lambda event, handler: listeners.setdefault(event, handler)
+    )
+
+    async def run():
+        assert await mod.async_setup(hass, {}) is True
+        urls = "|".join(str(wavs[n]) for n in ("a1", "a2"))
+        await hass.services.async_call(
+            "homeant_dlna", "play",
+            {"path": urls, "speaker": speaker.entity_id})
+        await asyncio.sleep(0.3)          # let the poll learn the duration
+        assert speaker.playing is not None
+        handler = listeners[mod.EVENT_HOMEASSISTANT_STOP]
+        await handler(None)
+        return speaker.playing
+
+    playing = asyncio.run(run())
+    assert playing is None, "shutdown must send Stop to the renderer"
+    assert speaker.stops >= 1, speaker.stops

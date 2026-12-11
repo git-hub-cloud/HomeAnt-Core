@@ -55,7 +55,7 @@ import voluptuous as vol
 
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.auth import async_sign_path
-from homeassistant.const import EVENT_HOMEASSISTANT_START
+from homeassistant.const import EVENT_HOMEASSISTANT_START, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceNotFound, ServiceNotSupported
 from homeassistant.helpers import entity_registry as er
@@ -125,6 +125,15 @@ END_MARGIN = 0.5               # remaining time below this => track is over
 FAIL_GRACE = 6.0               # duration still 0 after this => bad URL, skip
 WRAP_DROP = 5.0                # position fell by > this => track wrapped
 RESUME_SEEK_MIN = 2.0          # don't seek below this; replay from head instead
+# Resume seek-back.  Firmware parity (dlna_player.c:1301-1330): the S12's Play
+# over a session it has torn down only flips the state back to PLAYING and
+# leaves RelTime frozen (measured 2026-12-04: two Plays, rel stuck at 00:00:05
+# for 9 s).  Resume therefore rebuilds the session from the same URI and seeks
+# back once the renderer reports a parsed duration -- a Seek sent before that
+# is answered 200 and does nothing (measured 2026-12-04).
+RESUME_SEEKABLE_TIMEOUT = 8.0  # renderer must report a real duration by then
+RESUME_ADVANCE_WATCH = 4.0     # after the seek, how long to watch RelTime
+RESUME_ADVANCE_MIN = 1.5       # forward seconds that prove the seek landed
 # Pre-push probe.  Firmware parity (dlna_player.c:239-256): a dead URL is not
 # rejected by the renderer -- it answers 200 to SetAVTransportURI and then never
 # pulls a byte, so the only signal is "duration stayed 0", i.e. FAIL_GRACE of
@@ -927,6 +936,60 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             blocking=True,
         )
 
+    async def _refresh_quiet(speaker: str) -> None:
+        """Force a re-read of the renderer, never letting it raise."""
+        try:
+            await _refresh(speaker)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("DLNA resume: refresh failed: %s", err)
+
+    async def _wait_seekable(speaker: str) -> bool:
+        """True once the renderer is PLAYING and reports a parsed duration.
+
+        Same gate as the firmware's ``dur > 0`` condition: a Seek issued before
+        the stream is parsed is answered 200 and ignored, so the seek-back must
+        wait for a real duration instead of firing right after the push.
+        """
+        deadline = time.monotonic() + RESUME_SEEKABLE_TIMEOUT
+        while time.monotonic() < deadline:
+            await _refresh_quiet(speaker)
+            snap = _snapshot(speaker)
+            dur = snap.get("duration")
+            if (
+                str(snap.get("state") or "").strip().lower() not in IDLE_STATES
+                and isinstance(dur, (int, float))
+                and float(dur) > 0
+            ):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def _position_now(speaker: str) -> float | None:
+        await _refresh_quiet(speaker)
+        pos = _snapshot(speaker).get("position")
+        return float(pos) if isinstance(pos, (int, float)) else None
+
+    async def _seek_landed(speaker: str, base: float | None) -> bool:
+        """True once RelTime is seen moving again after the seek.
+
+        The 2026-12-11 failure was not a rejected Seek: the renderer answered
+        fine and then sat at the seek position with the state on PLAYING, no
+        error anywhere.  The only proof the seek did anything is RelTime
+        advancing, so that is what resume waits for before calling it done.
+        """
+        deadline = time.monotonic() + RESUME_ADVANCE_WATCH
+        start = base
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            pos = await _position_now(speaker)
+            if pos is None:
+                continue
+            if start is None:
+                start = pos
+            elif pos - start >= RESUME_ADVANCE_MIN:
+                return True
+        return False
+
     async def _poll_loop() -> None:
         """Poll the renderer and drive the queue.  Exits when queue is cleared.
 
@@ -995,6 +1058,15 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
                     q.finished = True
                     break
                 elif action == QueueState.IDLE:
+                    # The cached position can be ~10 s stale and resume seeks to
+                    # whatever is recorded here (measured 2026-12-11: resumed at
+                    # 15 s on a track that had stopped at 23 s).  Re-read once
+                    # while the renderer is quiet and correct the pause point.
+                    await _refresh_quiet(q.speaker)
+                    snap = _snapshot(q.speaker)
+                    pos = snap.get("position")
+                    if isinstance(pos, (int, float)) and float(pos) > 0:
+                        q.paused_pos = float(pos)
                     _LOGGER.warning(
                         "DLNA queue: stopped externally, resume available"
                     )
@@ -1087,26 +1159,64 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         if q.phase != "idle":
             return {"status": "playing", "message": "当前曲目仍在播放，无需续播。"}
         target = q.resume_target()
-        try:
-            if target is not None:
-                # Measured: renderer accepts Seek REL_TIME while playing.  A
-                # stopped renderer needs Play first, then Seek to the point.
-                await hass.services.async_call(
-                    "media_player", "media_play", {"entity_id": q.speaker}, blocking=True,
-                )
-                await _seek(q.speaker, target)
-                msg = f"已从第 {target:.0f} 秒续播。"
-            else:
-                # Too near the head (or no position reading): replay from start.
-                await _push(q.speaker, q.current)
-                msg = "已从当前曲目开头续播。"
-        except Exception as err:  # noqa: BLE001 - seek unsupported -> replay head
-            _LOGGER.warning("DLNA resume seek failed, replay from head: %s", err)
+        if target is not None:
+            # Firmware parity (dlna_player.c:1301-1330): rebuild the session
+            # from the same URI instead of calling Play on the torn-down one,
+            # wait for a parsed duration, seek back once, then verify RelTime
+            # actually moves -- the 2026-12-11 incident was a seek that was
+            # accepted and then left the stream frozen at the seek position.
             try:
                 await _push(q.speaker, q.current)
-                msg = "续播定位失败，已从当前曲目开头播放。"
-            except Exception as err2:  # noqa: BLE001
-                return {"status": "error", "message": f"续播失败：{err2}"}
+            except Exception as err:  # noqa: BLE001
+                return {"status": "error", "message": f"续播失败：{err}"}
+            q.mark_pushed(time.monotonic())
+            _start_poll()
+            if not await _wait_seekable(q.speaker):
+                _LOGGER.warning(
+                    "DLNA resume: renderer never reported a duration, playing "
+                    "from the start"
+                )
+                return {
+                    "status": "ok",
+                    "message": "渲染器没给出时长，已从当前曲目开头播放。",
+                }
+            try:
+                await _seek(q.speaker, target)
+            except Exception as err:  # noqa: BLE001 - seek unsupported
+                _LOGGER.warning("DLNA resume seek failed, replay from head: %s", err)
+                try:
+                    await _push(q.speaker, q.current)
+                except Exception as err2:  # noqa: BLE001
+                    return {"status": "error", "message": f"续播失败：{err2}"}
+                q.mark_pushed(time.monotonic())
+                return {
+                    "status": "ok",
+                    "message": "续播定位失败，已从当前曲目开头播放。",
+                }
+            base = await _position_now(q.speaker)
+            if await _seek_landed(q.speaker, base):
+                return {"status": "ok", "message": f"已从第 {target:.0f} 秒续播。"}
+            _LOGGER.warning(
+                "DLNA resume: seek accepted but RelTime stayed frozen, "
+                "replaying from the head"
+            )
+            try:
+                await _push(q.speaker, q.current)
+            except Exception as err:  # noqa: BLE001
+                return {"status": "error", "message": f"续播失败：{err}"}
+            q.mark_pushed(time.monotonic())
+            _start_poll()
+            return {
+                "status": "ok",
+                "message": "续播定位没生效，已改从当前曲目开头播放。",
+            }
+
+        try:
+            # Too near the head (or no position reading): replay from start.
+            await _push(q.speaker, q.current)
+            msg = "已从当前曲目开头续播。"
+        except Exception as err:  # noqa: BLE001
+            return {"status": "error", "message": f"续播失败：{err}"}
         q.mark_pushed(now)
         _start_poll()
         return {"status": "ok", "message": msg}
@@ -1308,5 +1418,36 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     def _on_start(_event) -> None:
         _expose_scripts()
 
+    async def _on_stop(_event) -> None:
+        """Silence the renderer when Core goes down.
+
+        A DLNA push outlives its controller: the renderer keeps pulling the URL
+        on its own, and the S12 loops a single URI instead of reporting STOPPED,
+        so a stopped Core left one track playing forever (measured 2026-12-11:
+        Core fully down, speaker still at 01:07/04:46 on the same URL).  Stop
+        what is on the speaker -- needle first when the URI never played, the
+        same rule the explicit stop uses -- and take the poll task down with it:
+        it has nothing left to drive, and a task still ticking at final writes
+        only delays shutdown.
+        """
+        nonlocal queue, poll_task
+        task, poll_task = poll_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("DLNA stop: poll task ended with %s", err)
+        q, queue = queue, None
+        if q is None or not q.urls:
+            return
+        try:
+            await _stop_or_mute(q, q.speaker)
+        except Exception as err:  # noqa: BLE001 - shutdown must never raise
+            _LOGGER.warning("DLNA stop: shutdown stop failed: %s", err)
+
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, _on_start)
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop)
     return True

@@ -1,6 +1,6 @@
 [project]
 name = "homeant"
-version = "0.1.4"
+version = "0.1.5"
 description = "Home Control by Agent — Control smart-home devices through AI agents"
 readme = "README.md"
 license = { text = "MIT" }
@@ -54,6 +54,14 @@ dependencies = [
     # no install); `getmac` is unconstrained by HA entirely.
     "async-upnp-client==0.49.0",
     "getmac==0.9.6",
+    # The `homeant` console script.  A path dependency rather than a one-off
+    # `uv pip install -e tools/launcher` on purpose: uv sync is exact, so any
+    # package outside the lockfile is *removed* on the next sync — the exe
+    # would survive in the working tree and then die on ImportError.  Declared
+    # here, every sync rebuilds it in .venv/Scripts, and install.ps1 only has
+    # to copy it next to the repository root (PATHEXT finds .EXE before .CMD,
+    # so a bare `homeant` never reaches a batch file's Ctrl+C prompt).
+    "homeant-launcher",
 ]
 
 # Aliyun PyPI mirror (primary, replaces default pypi.org)
@@ -66,6 +74,7 @@ default = true
 # (3 Windows patches applied: runner.py, util/resource.py, helpers/signal.py)
 [tool.uv.sources]
 homeassistant = { path = "./core", editable = true }
+homeant-launcher = { path = "./tools/launcher", editable = true }
 
 [tool.uv]
 package = false
