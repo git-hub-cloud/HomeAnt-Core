@@ -475,7 +475,7 @@ def test_queue_scripts_and_services_registered(monkeypatch):
     mod = _load_dlna(monkeypatch)
     src = (REPO_ROOT / "config" / "custom_components" / "homeant_dlna"
            / "__init__.py").read_text(encoding="utf-8")
-    for svc in ("play", "resume", "stop", "clear"):
+    for svc in ("play", "resume", "pause", "next", "replay", "stop", "clear"):
         assert f'"{svc}"' in src
     assert '"cancel"' not in src and "CANCEL_SCRIPT_ALIAS" not in src
     assert '"enqueue"' not in src
@@ -483,11 +483,17 @@ def test_queue_scripts_and_services_registered(monkeypatch):
     assert mod.RESUME_SCRIPT_ALIAS == "HomeAntDLNAResume"
     assert mod.STOP_SCRIPT_ALIAS == "HomeAntDLNAStop"
     assert mod.CLEAR_SCRIPT_ALIAS == "HomeAntDLNClear"
+    assert mod.PAUSE_SCRIPT_ALIAS == "HomeAntDLNAPause"
+    assert mod.NEXT_SCRIPT_ALIAS == "HomeAntDLNANext"
+    assert mod.REPLAY_SCRIPT_ALIAS == "HomeAntDLNAReplay"
     scripts = (REPO_ROOT / "config" / "scripts.yaml").read_text(encoding="utf-8")
     assert "alias: HomeAntDLNAPlay" in scripts
     assert "alias: HomeAntDLNAResume" in scripts
     assert "alias: HomeAntDLNAStop" in scripts
     assert "alias: HomeAntDLNClear" in scripts
+    assert "alias: HomeAntDLNAPause" in scripts
+    assert "alias: HomeAntDLNANext" in scripts
+    assert "alias: HomeAntDLNAReplay" in scripts
     assert "HomeAntDLNACancel" not in scripts
     assert "alias: HomeAntDLNAEnqueue" not in scripts
     assert "multiple: true" not in scripts  # no string[] field in the MCP schema

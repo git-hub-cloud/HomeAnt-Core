@@ -304,16 +304,86 @@ homeant_dlna_resume:
     - stop: "DLNA 续播已处理"
       response_variable: result
 
+homeant_dlna_pause:
+  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNAPause（组件 expose 靠它）。
+  alias: HomeAntDLNAPause
+  description: |
+    暂停 暂停一下 先暂停 暂时停一下 挂起 待会再听 pause hold
+    ── 暂停 DLNA 连播：队列、当前曲目、播放秒数全部保留，稍后调用
+    HomeAntDLNAResume 从原处接着播。
+    与 HomeAntDLNAStop 的区别：这里只是「暂停」，音箱可能立刻安静也可能
+    拆掉会话（本渲染器会拆），但队列与位置都不动；「先不听了」那种语气且
+    之后不一定续播的，用 HomeAntDLNAStop。
+    已经在暂停/空闲状态时再调一次不会给音箱发指令，返回 already_paused。
+    一轮已经播完时返回 round_finished（要用 HomeAntDLNAReplay 重播）。
+    返回 {"result": {status, message}}：ok / already_paused / round_finished /
+    no_queue / error。
+  icon: mdi:pause-circle-outline
+  mode: single
+  sequence:
+    - service: homeant_dlna.pause
+      response_variable: dlna_result
+    - variables:
+        result:
+          status: "{{ dlna_result.status }}"
+          message: "{{ dlna_result.message }}"
+    - stop: "DLNA 暂停已处理"
+      response_variable: result
+
+homeant_dlna_next:
+  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNANext（组件 expose 靠它）。
+  alias: HomeAntDLNANext
+  description: |
+    下一首 跳过这首 跳过 切歌 换下一首 不要这首 next skip
+    ── 跳到这一轮的下一条并立刻播放。只跳一条，不会重开一轮。
+    如果当前已经是这一轮的最后一条，等于结束本轮：停播、队列保留，
+    返回 round_finished（之后可用 HomeAntDLNAReplay 重播整轮）。
+    返回 {"result": {status, message}}：ok / round_finished / no_queue / error。
+  icon: mdi:skip-next
+  mode: single
+  sequence:
+    - service: homeant_dlna.next
+      response_variable: dlna_result
+    - variables:
+        result:
+          status: "{{ dlna_result.status }}"
+          message: "{{ dlna_result.message }}"
+    - stop: "DLNA 下一首已处理"
+      response_variable: result
+
+homeant_dlna_replay:
+  # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNAReplay（组件 expose 靠它）。
+  alias: HomeAntDLNAReplay
+  description: |
+    重播 从头再放 重新播放这一批 再来一遍 整轮重播 replay restart
+    ── 把游标拨回本批第一首，重新走完这一轮（B1 B2 B3 → A1 A2）。
+    与 HomeAntDLNAResume 的区别：resume 认得暂停时停在第几秒，replay 不管
+    停在哪，一律从本批第一首开头放；本轮已播完也可以直接 replay。
+    不增删队列里的条目。
+    返回 {"result": {status, message}}：ok / no_queue / error。
+  icon: mdi:repeat
+  mode: single
+  sequence:
+    - service: homeant_dlna.replay
+      response_variable: dlna_result
+    - variables:
+        result:
+          status: "{{ dlna_result.status }}"
+          message: "{{ dlna_result.message }}"
+    - stop: "DLNA 重播已处理"
+      response_variable: result
+
 homeant_dlna_stop:
   # ⚠️ 跨环境契约：alias 必须保持 HomeAntDLNAStop（组件 expose 靠它）。
   alias: HomeAntDLNAStop
   description: |
-    停止播放但保留 DLNA 连播队列，用户说「暂停」「先停一下」时用这个。
+    停止播放但保留 DLNA 连播队列，用户说「先不听了」「停一下别放了」时用这个。
+    只是「暂停一下、马上还要接着听」的用 HomeAntDLNAPause，它连音箱会话都不拆。
     队列不清空：之后 HomeAntDLNAResume 会从停止的那首、那个秒数继续。
     真正要丢掉队列（用户说「别放了」「关掉音乐」「换一张歌单」）用 HomeAntDLNClear。
     队列本来就是空的时候返回 no_queue，对音箱的停止照样会发，不算失败。
     返回 {"result": {status, message}}：ok / no_queue / error。
-  icon: mdi:pause
+  icon: mdi:stop-circle-outline
   mode: single
   sequence:
     - service: homeant_dlna.stop

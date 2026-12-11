@@ -1,7 +1,7 @@
 {
   "domain": "homeant_dlna",
   "name": "HomeAnt DLNA Speaker",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "documentation": "https://github.com/git-hub-cloud/HomeAnt-Core",
   "codeowners": ["git-hub-cloud"],
   "dependencies": ["http"],

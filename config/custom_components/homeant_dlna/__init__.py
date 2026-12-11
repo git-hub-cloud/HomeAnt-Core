@@ -90,14 +90,20 @@ SIGN_TTL = timedelta(days=3650)
 # scripts.yaml, same mechanism homeant_voice uses to expose its scripts.
 #
 # Names follow the firmware's dlna.control action set one-for-one:
-#   play / resume(replay) / stop / clear.  "stop" keeps the ring so it can be
-#   resumed; "clear" is the only action that wipes it.  Naming the wipe action
-#   "stop" (as an earlier version did) hides that difference from every caller.
+#   play / resume / stop / clear / pause / next / replay.  "stop" keeps the ring
+#   so it can be resumed; "clear" is the only action that wipes it.  Naming the
+#   wipe action "stop" (as an earlier version did) hides that difference from
+#   every caller.  All seven have an MCP-visible script (see scripts.yaml and
+#   _expose_scripts) -- a service no script reaches is a service an agent
+#   cannot call.
 PLAY_SCRIPT_ALIAS = "HomeAntDLNAPlay"
 SELECT_SCRIPT_ALIAS = "HomeAntDLNASelect"
 RESUME_SCRIPT_ALIAS = "HomeAntDLNAResume"
 STOP_SCRIPT_ALIAS = "HomeAntDLNAStop"
 CLEAR_SCRIPT_ALIAS = "HomeAntDLNClear"
+PAUSE_SCRIPT_ALIAS = "HomeAntDLNAPause"
+NEXT_SCRIPT_ALIAS = "HomeAntDLNANext"
+REPLAY_SCRIPT_ALIAS = "HomeAntDLNAReplay"
 ASSISTANT = "conversation"
 
 # ── sequential playback (D27) ──────────────────────────────────────────────
@@ -1105,6 +1111,123 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         _start_poll()
         return {"status": "ok", "message": msg}
 
+    async def pause(call) -> dict[str, str]:
+        """Pause playback and keep everything (firmware: dlna.control pause).
+
+        Same bookkeeping as ``stop`` before the call: the poll loop must not
+        read the renderer going quiet as an external stop, and ``resume`` seeks
+        back to the position recorded here.  Unlike ``stop`` this asks the
+        renderer to pause instead of stopping it -- on this renderer a pause
+        tears the stream down anyway (measured 2026-12-04), which is why
+        ``resume`` rebuilds the session and seeks.
+        """
+        q = queue
+        if q is None:
+            return {"status": "no_queue", "message": "没有 DLNA 播放队列。"}
+        if q.finished:
+            return {
+                "status": "round_finished",
+                "message": "本轮已播完并停止；resume / replay 可从本批第一首重播。",
+            }
+        if q.phase != "playing":
+            # Idempotent: a second pause must not touch the speaker again.
+            return {"status": "already_paused", "message": "当前没有在播放，无需暂停。"}
+        q.phase = "idle"
+        q.paused_pos = q.last_pos
+        try:
+            await hass.services.async_call(
+                "media_player", "media_pause", {"entity_id": q.speaker}, blocking=True,
+            )
+        except (ServiceNotFound, ServiceNotSupported) as err:
+            # dlna_dmr derives its feature set from the live transport state, and
+            # HA's cached state can be ~10 s stale right after a push.  Re-read
+            # once: an idle renderer has nothing to pause (already_paused is the
+            # honest answer), a playing one just needs the retry the stale
+            # feature set denied.
+            try:
+                await _refresh(q.speaker)
+            except Exception as refresh_err:  # noqa: BLE001
+                _LOGGER.debug("DLNA pause: refresh failed: %s", refresh_err)
+            if _snapshot(q.speaker)["state"] in IDLE_STATES:
+                _LOGGER.debug("DLNA pause: %s is already idle (%s)", q.speaker, err)
+                return {
+                    "status": "already_paused",
+                    "message": "音箱当前已停止，无需暂停；队列与进度已保留。",
+                }
+            try:
+                await hass.services.async_call(
+                    "media_player", "media_pause", {"entity_id": q.speaker},
+                    blocking=True,
+                )
+            except (ServiceNotFound, ServiceNotSupported) as err2:
+                # Nothing was paused, so undo the bookkeeping: the poll loop must
+                # keep treating this track as live.
+                q.phase = "playing"
+                q.paused_pos = None
+                _LOGGER.warning("DLNA pause: %s cannot pause now (%s)", q.speaker, err2)
+                return {"status": "error", "message": f"暂停失败：{err2}"}
+        return {
+            "status": "ok",
+            "message": "已暂停，队列保留；resume 可从当前进度续播。",
+        }
+
+    async def next_track(call) -> dict[str, str]:
+        """Skip to the next track of this round (firmware: dlna.control next).
+
+        One step only -- it does not reopen a round.  On the last track the
+        round is over, so the same end-of-round handling as the poll loop runs
+        (stop, with the needle when the track never played).
+        """
+        q = queue
+        if q is None:
+            return {"status": "no_queue", "message": "没有 DLNA 播放队列。"}
+        now = time.monotonic()
+        if not q.advance(now):
+            try:
+                await _stop_or_mute(q, q.speaker)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("DLNA next: stop failed: %s", err)
+            q.finished = True
+            return {
+                "status": "round_finished",
+                "message": "已是本轮最后一首，已停止；队列保留，replay 可重播。",
+            }
+        try:
+            err = await _push_alive(q)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+        if err:
+            try:
+                await _stop_or_mute(q, q.speaker)
+            except Exception as stop_err:  # noqa: BLE001
+                _LOGGER.warning("DLNA next: stop failed: %s", stop_err)
+            q.finished = True
+            return {"status": "error", "message": f"下一首无法播放：{err}"}
+        _start_poll()
+        return {"status": "ok", "message": "已跳到下一首。"}
+
+    async def replay(call) -> dict[str, str]:
+        """Replay the kept queue from this round's head (firmware: dlna.control replay).
+
+        Unlike ``resume`` it ignores the pause point: the cursor is rewound to
+        ``rstart`` first, so replaying a finished round is the same call as
+        restarting a running one from its head.
+        """
+        q = queue
+        if q is None:
+            return {"status": "no_queue", "message": "没有 DLNA 播放队列。"}
+        now = time.monotonic()
+        q.rewind(now)
+        try:
+            err = await _push_alive(q)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+        if err:
+            q.finished = True
+            return {"status": "error", "message": f"重播失败：{err}"}
+        _start_poll()
+        return {"status": "ok", "message": "已从本批第一首重新播放。"}
+
     async def stop(call) -> dict[str, str]:
         """Stop the speaker and KEEP the queue (firmware: dlna.control stop).
 
@@ -1157,6 +1280,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         return {"status": "ok", "message": "已停止播放并清空播放队列。"}
 
     hass.services.async_register(DOMAIN, "resume", resume, supports_response=True)
+    hass.services.async_register(DOMAIN, "pause", pause, supports_response=True)
+    hass.services.async_register(DOMAIN, "next", next_track, supports_response=True)
+    hass.services.async_register(DOMAIN, "replay", replay, supports_response=True)
     hass.services.async_register(DOMAIN, "stop", stop, supports_response=True)
     hass.services.async_register(DOMAIN, "clear", clear, supports_response=True)
 
@@ -1172,6 +1298,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             if entry.domain == "script" and entry.original_name in (
                 PLAY_SCRIPT_ALIAS, SELECT_SCRIPT_ALIAS, RESUME_SCRIPT_ALIAS,
                 STOP_SCRIPT_ALIAS, CLEAR_SCRIPT_ALIAS,
+                PAUSE_SCRIPT_ALIAS, NEXT_SCRIPT_ALIAS, REPLAY_SCRIPT_ALIAS,
             ):
                 async_expose_entity(hass, ASSISTANT, entry.entity_id, True)
                 if not async_should_expose(hass, ASSISTANT, entry.entity_id):

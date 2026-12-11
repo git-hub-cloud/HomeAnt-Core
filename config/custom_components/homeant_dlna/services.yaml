@@ -56,6 +56,28 @@ resume:
     or the next play. Once the round has finished it is kept too, so resume
     replays that round from its own first track.
 
+pause:
+  name: Pause the DLNA queue
+  description: >-
+    Pause playback and KEEP everything: the queue, the current track and the
+    position (firmware: dlna.control pause). resume then continues from the same
+    point. Use stop instead when the speaker itself should be stopped, or clear
+    to drop the queue. Calling it when nothing is playing is a no-op.
+
+next:
+  name: Skip to the next track of this round
+  description: >-
+    Step one track forward inside the current round (firmware: dlna.control
+    next). It does not reopen the round: on the last track the round is over and
+    the speaker is stopped, with the queue kept for replay.
+
+replay:
+  name: Replay the queue from this round's first track
+  description: >-
+    Rewind to where this round started and play from there (firmware:
+    dlna.control replay). Unlike resume it ignores the pause point, so it also
+    restarts a round that already finished. Nothing is added or removed.
+
 stop:
   name: Stop the DLNA speaker, keep the queue
   description: >-
