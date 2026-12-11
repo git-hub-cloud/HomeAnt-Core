@@ -11,7 +11,7 @@ Reads version from pyproject.toml and produces three kinds of artifact:
   dist/install.sh / install.ps1     online installers, stamped with the version
                                     and the zip digest, uploaded to the release
                                     host under their fixed names
-  dist/install-{version}-{tag}.{sh,ps1}
+  dist/install-{version}-{tag}.{sh,ps1}.bak
                                     the same bytes under an immutable name, so a
                                     release can be pinned and audited even after
                                     the fixed entry point moves on
@@ -77,6 +77,59 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from typing import NoReturn
+
+
+# ---- reporting: one failure, in red, on stderr ----
+# dist-pack talks to a human who is about to publish something, so a refusal
+# has to look like a refusal.  Same vocabulary, same paint() signature as
+# scripts/homeant.py and scripts/check-wheels.py — each script stays
+# self-contained (they are loaded by path, never imported), but the names agree.
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RESET = "\033[0m"
+_STD_ERROR_HANDLE = -12
+
+
+def paint(text: str, code: str, use_color: bool = True) -> str:
+    """``text`` opened with ``code`` and closed with RESET, or unchanged."""
+    return f"{code}{text}{RESET}" if use_color and code else text
+
+
+def _stderr_is_console() -> bool:
+    """True when stderr is a terminal that can be trusted with escape bytes.
+
+    CI captures stderr as a pipe, and a coloured line there is mojibake in every
+    log it lands in.  On Windows the console also has to be told to interpret
+    ANSI at all — ``SetConsoleMode`` with ENABLE_VIRTUAL_TERMINAL_PROCESSING.
+    """
+    stream = sys.stderr
+    if stream is None or not stream.isatty():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleMode(kernel32.GetStdHandle(_STD_ERROR_HANDLE), 7)
+        except Exception:
+            return False
+    return True
+
+
+_COLOR = _stderr_is_console()
+
+
+def die(message: str) -> NoReturn:
+    """Stop the run with ``message`` as its last word, in red.
+
+    ``SystemExit`` carries the text so a caller (a test, a wrapper) can still
+    read it; the colour is added only for a terminal, so ``str(exc)`` stays
+    clean under pytest.
+    """
+    raise SystemExit(paint(message, RED, _COLOR))
+
 
 # ---- online installers: stamped into dist/ for upload, never zipped ----
 # Source lives in scripts/ at the repo root; only the basename is written to
@@ -118,7 +171,7 @@ def arc_name(version: str, digest: str) -> str:
 
 # The installers get the same treatment as the zip: the fixed name
 # (`install.sh`) is the entry point documentation and `curl | sh` point at, and
-# it has to keep moving; the versioned copy (`install-0.1.1-588ba06a.sh`) is the
+# it has to keep moving; the versioned copy (`install-0.1.1-588ba06a.sh.bak`) is the
 # immutable record of what that release actually shipped.  Same bytes, two names
 # — because "the installer changed" is the one failure the digest inside it
 # cannot report: the script holding the checksum is exactly the script you would
@@ -127,7 +180,13 @@ def arc_name(version: str, digest: str) -> str:
 # `{tag}` is the same 8 hex as the zip in the same release (one `digest[:TAG_LEN]`
 # feeds both), so a versioned installer pairs with the archive it installs by
 # name, and a stale download is visible without opening either file.
-VERSIONED_INSTALL = "install-{version}-{tag}{suffix}"
+#
+# The `.bak` suffix is deliberate: this copy is an archive of what was published,
+# not an entry point.  Without it the name reads as "run me" - same extension,
+# same first line, sitting next to the real installer - and the one thing nobody
+# should do with a pinned build is execute it; it stamps a fixed version and
+# digest into whatever it installs.
+VERSIONED_INSTALL = "install-{version}-{tag}{suffix}.bak"
 
 
 def versioned_name(version: str, digest: str, suffix: str) -> str:
@@ -219,7 +278,7 @@ def read_version(pyproject: Path) -> str:
     text = pyproject.read_text(encoding="utf-8")
     m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', text)
     if not m:
-        sys.exit("ERROR: version not found in pyproject.toml")
+        die("ERROR: version not found in pyproject.toml")
     return m.group(1)
 
 
@@ -247,7 +306,7 @@ def sync_constraints(repo_root: Path, ha_version: str) -> tuple[int, bool]:
     """
     src = repo_root / CONSTRAINTS_REL
     if not src.exists():
-        sys.exit(f"ERROR: {CONSTRAINTS_REL} not found")
+        die(f"ERROR: {CONSTRAINTS_REL} not found")
 
     entries: list[str] = []
     for raw in src.read_text(encoding="utf-8").splitlines():
@@ -255,7 +314,7 @@ def sync_constraints(repo_root: Path, ha_version: str) -> tuple[int, bool]:
         if line:
             entries.append(line)
     if not entries:
-        sys.exit(f"ERROR: no pins found in {CONSTRAINTS_REL}")
+        die(f"ERROR: no pins found in {CONSTRAINTS_REL}")
 
     new_block = "\n".join(
         [
@@ -274,7 +333,7 @@ def sync_constraints(repo_root: Path, ha_version: str) -> tuple[int, bool]:
     if begin >= 0:
         end = text.find(GENERATED_END, begin)
         if end < 0:
-            sys.exit("ERROR: constraint block has a begin marker but no end marker")
+            die("ERROR: constraint block has a begin marker but no end marker")
         end += len(GENERATED_END)
         if text[begin:end] == new_block:
             return len(entries), False
@@ -285,7 +344,7 @@ def sync_constraints(repo_root: Path, ha_version: str) -> tuple[int, bool]:
         # everything else in [tool.uv] untouched.
         m = re.search(r"(?ms)^constraint-dependencies = \[.*?^\]", text)
         if not m:
-            sys.exit("ERROR: constraint-dependencies block not found in pyproject.toml")
+            die("ERROR: constraint-dependencies block not found in pyproject.toml")
         head = text[: m.start()].splitlines(keepends=True)
         while head and head[-1].lstrip().startswith("#"):
             head.pop()
@@ -696,7 +755,7 @@ def ensure_lock(repo_root: Path, uv: Path | None) -> str:
     )
     if run.returncode != 0:
         detail = (run.stderr or run.stdout).strip()
-        sys.exit(
+        die(
             "ERROR: uv lock failed — pyproject.toml cannot be resolved.\n"
             "  Most likely: a pin disagrees with HA's own requirements, or core/\n"
             "  was bumped without updating pyproject.toml.\n"
@@ -712,7 +771,7 @@ def clean_dist(out_dir: Path, repo_root: Path) -> None:
     repo_root would take the project with it.
     """
     if out_dir.name != "dist" or out_dir.parent != repo_root:
-        sys.exit(f"ERROR: refusing to clean unexpected path: {out_dir}")
+        die(f"ERROR: refusing to clean unexpected path: {out_dir}")
     if out_dir.exists():
         print(f"  clean:   dist/")
         shutil.rmtree(out_dir)
@@ -790,6 +849,32 @@ def _git_stamp(repo_root: Path) -> tuple[int, str] | None:
     return epoch, f"last commit {short} (git log -1 --format=%ct)"
 
 
+def working_tree_changes(repo_root: Path) -> list[str] | None:
+    """``git status --porcelain`` lines, or None when git cannot answer.
+
+    The archive is dated by the last commit (see entry_epoch), so an archive
+    packed from a dirty tree would carry a name that points at a commit which
+    does not contain the code inside it — the one thing a date-stamped release
+    name is supposed to guarantee.  Staged, unstaged and untracked all count:
+    collect_files() walks the working tree, so anything uncommitted can still
+    end up inside the zip.
+
+    None (no git, not a checkout) is not an error here: entry_epoch() already
+    refuses a tree with no commit to date by, and it says so in one line.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain",
+             "--untracked-files=normal"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
 def entry_epoch(repo_root: Path) -> tuple[int, str]:
     """``(epoch, where it came from)`` for every entry's timestamp.
 
@@ -811,14 +896,14 @@ def entry_epoch(repo_root: Path) -> tuple[int, str]:
         try:
             epoch = int(raw)
         except ValueError:
-            sys.exit(f"ERROR: SOURCE_DATE_EPOCH={raw!r} is not an epoch")
+            die(f"ERROR: SOURCE_DATE_EPOCH={raw!r} is not an epoch")
         if epoch < _ZIP_EPOCH_FLOOR:
             return _ZIP_EPOCH_FLOOR, f"SOURCE_DATE_EPOCH={epoch} clamped to 1980-01-01Z"
         return epoch, f"SOURCE_DATE_EPOCH={epoch}"
 
     found = _git_stamp(repo_root)
     if found is None:
-        sys.exit(
+        die(
             "ERROR: no commit to date this build by, and SOURCE_DATE_EPOCH is unset.\n"
             "       Pack a git checkout, or name the epoch yourself:\n"
             "         SOURCE_DATE_EPOCH=<epoch> python scripts/dist-pack.py"
@@ -888,7 +973,7 @@ def stamp_install_scripts(
     describes are already final, so this step cannot invalidate them.
 
     Each script is written twice — under its fixed name and under an immutable
-    `install-{version}-{tag}` name. The bytes are identical by construction (one
+    `install-{version}-{tag}.bak` name. The bytes are identical by construction (one
     string, two paths), which is the point: the fixed name is what `curl | sh`
     reaches and it has to keep moving; the versioned one is what a release can be
     held to after that name has moved on to the next build.
@@ -980,15 +1065,15 @@ def verify_zip(zip_path: Path, expected_entries: int) -> None:
             bad = zf.testzip()
             got = len(zf.namelist())
     except zipfile.BadZipFile as exc:
-        sys.exit(
+        die(
             f"ERROR: {zip_path.name} is not a readable zip ({exc})\n"
             "       No central directory — the writer was interrupted or the\n"
             "       disk filled up. Nothing was renamed into place; pack again."
         )
     if bad is not None:
-        sys.exit(f"ERROR: {zip_path.name} failed its CRC check on {bad}; pack again")
+        die(f"ERROR: {zip_path.name} failed its CRC check on {bad}; pack again")
     if got != expected_entries:
-        sys.exit(
+        die(
             f"ERROR: {zip_path.name} holds {got} entries, expected {expected_entries}\n"
             "       The archive is short — pack again."
         )
@@ -996,9 +1081,36 @@ def verify_zip(zip_path: Path, expected_entries: int) -> None:
     print(f"  verify:  {got} entries, CRC OK, {size_mb:.1f} MB")
 
 
+def refuse_if_dirty(repo_root: Path) -> None:
+    """Exit unless every change is committed.
+
+    Everything in main() either reads like a date or writes, and neither should
+    happen for an archive that cannot be named honestly.
+    """
+    changes = working_tree_changes(repo_root)
+    if not changes:
+        return
+    shown = changes[:10]
+    more = len(changes) - len(shown)
+    die(
+        "ERROR: uncommitted changes in the working tree — commit everything "
+        "before packing.\n"
+        "       The archive is named after the last commit's timestamp, so a "
+        "build from a\n"
+        "       dirty tree would be named for a commit that does not contain "
+        "this code.\n"
+        + "\n".join(f"       {line}" for line in shown)
+        + (f"\n       ... and {more} more" if more else "")
+        + "\n       git status --porcelain lists them; commit, then pack again."
+    )
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     pyproject = repo_root / "pyproject.toml"
+
+    # -1. a dirty tree has no commit to name this build after.  It goes first.
+    refuse_if_dirty(repo_root)
 
     version = read_version(pyproject)
     ha_version = read_ha_version(repo_root)
@@ -1014,7 +1126,7 @@ def main() -> None:
     #    touched (including dist/).
     problems = check_drift(repo_root, version)
     if problems:
-        sys.exit(
+        die(
             "ERROR: installer drift — fix before packing:\n"
             + "\n".join(f"  - {p}" for p in problems)
         )
@@ -1030,7 +1142,7 @@ def main() -> None:
     pyproject_text = pyproject.read_text(encoding="utf-8")
     problems = verify_pins(pyproject_text, ha_version)
     if problems:
-        sys.exit(
+        die(
             "ERROR: version pins disagree — fix before packing:\n"
             + "\n".join(f"  - {p}" for p in problems)
         )
@@ -1110,5 +1222,26 @@ def main() -> None:
         print(f"  core/{name}")
     print()
 
+def run_pack(entry=main) -> int:
+    """Run ``entry``, turning an unexpected failure into one red line.
+
+    Same contract as homeant.py's run_cli and install.ps1's trap: the person
+    reading a failed pack needs the sentence, not the stack.  SystemExit passes
+    through, because every refusal here already printed its own reason.
+    """
+    try:
+        return entry()
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        die("ERROR: interrupted — dist/ may hold a partial build, pack again")
+    except Exception as exc:
+        if os.environ.get("HOMEANT_DEBUG", "").strip() not in ("", "0"):
+            import traceback
+
+            traceback.print_exc()
+        die(f"ERROR: {type(exc).__name__}: {exc}")
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(run_pack() or 0)

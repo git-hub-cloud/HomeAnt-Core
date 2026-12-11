@@ -59,4 +59,9 @@ def main() -> None:
         rc = subprocess.call([sys.executable, str(script), *sys.argv[1:]])
     except KeyboardInterrupt:      # Windows may still raise before the handler
         rc = 130
+    except OSError as exc:
+        # One line, and not a traceback: this launcher exists to be invisible,
+        # so the only failure it can own is "the interpreter would not start".
+        sys.stderr.write(f"[homeant] FAIL: cannot start the CLI — {exc}\n")
+        rc = 1
     sys.exit(rc)

@@ -457,7 +457,12 @@ def scan_index(pin: tuple[str, str], index_url: str, refresh: bool):
 # ------------------------------------------------------------------------- output
 
 
-def paint(text: str, code: str | None, use_color: bool) -> str:
+def paint(text: str, code: str | None, use_color: bool = True) -> str:
+    """``text`` in ``code``, closed with RESET; plain when colour is off.
+
+    Signature and behaviour are the same three lines as homeant.py's and
+    dist-pack.py's paint(): colour is a parameter, not a property of the text.
+    """
     return f"{code}{text}{RESET}" if use_color and code else text
 
 
@@ -585,5 +590,28 @@ def main() -> int:
     return 0
 
 
+def run_report(entry=main) -> int:
+    """Run ``entry``, turning an unexpected failure into one red line.
+
+    Same contract as homeant.py's run_cli, dist-pack.py's run_pack and
+    install.ps1's trap.  This script talks to a release engineer, so a stack
+    trace in place of "which pin is wrong" is a loss.
+    """
+    try:
+        return entry()
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        print(paint("interrupted", RED), file=sys.stderr)
+        return 130
+    except Exception as exc:
+        if os.environ.get("HOMEANT_DEBUG", "").strip() not in ("", "0"):
+            import traceback
+
+            traceback.print_exc()
+        print(paint(f"ERROR: {type(exc).__name__}: {exc}", RED), file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_report())

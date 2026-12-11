@@ -52,7 +52,79 @@ $ServiceName           = "homeant"
 
 function _info($m) { Write-Host "[install] $m" }
 function _err($m)  { Write-Host "[install] $m" -ForegroundColor Red }
-function _fatal($m) { _err $m; throw $m }
+
+# Is this script the whole program, or a fragment running inside somebody else's
+# session?  The exit code is the report in the first case and `exit` would take
+# the console window down in the second, so every failure path asks this first.
+#
+#   powershell -File install.ps1   → $PSCommandPath is set (the local tree's
+#                                    hand-over, and the documented Windows use)
+#   powershell -Command ...        → no $PSCommandPath, but the command line
+#                                    says so: this is how homeant.py hands over
+#                                    to the *online* installer
+#   irm ... | iex                  → neither, and there is a user's window
+#                                    underneath it
+$OwnProcess = [bool]$PSCommandPath -or
+              ([Environment]::GetCommandLineArgs() -contains '-Command')
+
+# Stopping a script from inside a function has one mechanism: throw.  Under our
+# own process that is never used (exit is), but under `irm ... | iex` the throw
+# would be rendered by PowerShell as eight lines of plumbing around the one line
+# we already printed:
+#
+#     Exception: Line 86 | throw $m
+#     |      ~~~~~~~~
+#     | <the same message again>
+#
+# A script-level trap owns that throw instead: `return` ends the script, prints
+# nothing, and leaves the caller's prompt (and the red line above it) alive -
+# measured on Windows PowerShell 5.1 and on 7.x.  Only our own sentinel is
+# swallowed; anything unexpected takes `break`, which restores PowerShell's
+# normal reporting instead of hiding a real bug.
+$Stopped = 'HomeAnt: stopped'
+$script:Stopping = $false
+trap {
+    # The sentinel: _fatal or _start_refused already printed the red line.
+    if ($script:Stopping -and "$_" -eq $Stopped) { return }
+    # Anything else is a bug or an uncaught internal throw.  One red line, the
+    # same shape as every other refusal; the block is one variable away.
+    # ("0" and "" mean off, the same rule the Python scripts' HOMEANT_DEBUG has.)
+    $__debug = "$env:HOMEANT_DEBUG".Trim()
+    if ($__debug -and $__debug -ne '0') { break }
+    _err "FAIL: $_"
+    if ($OwnProcess) { exit 1 }
+    return
+}
+
+# Failure exit, in two shapes, because the two ways this file runs end
+# differently:
+#
+#   as our own process (`$OwnProcess`).  The exit code is the whole report and
+#   a throw there only adds plumbing around a one-line diagnosis.
+#
+#   inside the caller's session (`irm ... | iex`).  `exit` would tear the
+#   session down and take the console window with it, so the failure has to
+#   surface as the sentinel above and be caught by the trap.
+function _fatal($m, $hint) {
+    _err $m
+    # The command goes on its own indented line, never inside the sentence: the
+    # console wraps a long sentence and the half that survives is the half
+    # nobody needs. Same shape as homeant.py's log_run and install.sh's _fatal.
+    if ($hint) { _info "      run: $hint" }
+    if ($OwnProcess) { exit 1 }
+    $script:Stopping = $true
+    throw $Stopped
+}
+
+# `homeant start` refused and said why - its red FAIL line plus the command that
+# fixes it.  This prints nothing at all: a second line, in any colour, is that
+# sentence again.  The status is the rest of the report.
+# Same two shapes as _fatal, for the same two reasons.
+function _start_refused($rc) {
+    if ($OwnProcess) { exit $rc }
+    $script:Stopping = $true
+    throw $Stopped
+}
 
 # Display form of a path: ~/rest when it sits under the profile, unchanged
 # otherwise.  The same rule install.sh's _tilde and homeant.py's _home_tilde
@@ -180,7 +252,7 @@ function _preflight {
         # in Windows PowerShell 5.1.
         $who = "unknown"
         try { $who = (Get-Process -Id $owner -ErrorAction Stop).ProcessName } catch { }
-        _fatal "port $($entry.Port) ($($entry.Label)) is already in use by PID $owner ($who) - stop it and re-run. HomeAnt will not take a port it does not own."
+        _fatal "port $($entry.Port) ($($entry.Label)) is already in use by PID $owner ($who) - stop it and re-run. HomeAnt will not take a port it does not own." "Stop-Process -Id $owner"
     }
 
     # --- program checks (reserved) ---
@@ -547,49 +619,30 @@ function _stop_hass {
 }
 
 # ============================================================
-# replace the integrations this tree ships
+# make the next start redeploy
 # ============================================================
 # ~/.homeant/custom_components is written by `homeant start`, and start only
 # fills gaps: a missing target is copied, an existing one is merged - and a
 # merge cannot rewrite a .py (only yaml/json have merge semantics).  A fixed
 # integration would therefore never reach a deployment that already had one.
 #
-# Two callers, one rule: the published install (bottom of main()) and
-# `--upgrade` inside a source tree.  Both end in `homeant start`, so both need
-# the same "remove what this tree ships, then let start copy it in" step - and
-# both must remove exactly the same set, which is why the scan lives here once
-# instead of being written twice and drifting.
+# The step that fixes that - remove what this tree ships, then copy it back in -
+# now lives inside `start` (homeant.py: _ensure_seed → _prune_shipped_components),
+# so it runs *after* every gate.  It used to live here, which is how a start
+# that refused (Windows: unregistered service, no elevated prompt) left
+# custom_components empty with nothing to put it back.
 #
-# Deleting rather than copying over is deliberate: copying into an existing
-# directory leaves behind files the tree no longer ships, and HA keeps
-# importing them.  Only domains named by the two shipped sources are removed -
-# a component the user added by hand is not in that list and stays put.
+# What the installer still owns is the trigger: dropping the seed marker makes
+# `_seed_ready()` answer false even when this tree's fingerprint is unchanged,
+# so "re-run the install" means "redeploy", not "nothing to do".  Deleting a
+# marker is the whole write: if start then refuses, the tree is intact and the
+# next successful start simply deploys.
 #
-# $Root is the tree to read the domain names from; the target is always
-# $env:USERPROFILE\.homeant\custom_components.  Same text as install.sh.
-function _ReplaceShippedComponents([string]$Root) {
-    $haCc = Join-Path $env:USERPROFILE ".homeant\custom_components"
-    if (-not (Test-Path $haCc)) { return }
-    # Drop the seed marker too: it is the other thing `start` consults before
-    # deciding that its deploy already ran.
+# Same text as install.sh.
+function _InvalidateSeed() {
     $seedMarker = Join-Path $env:USERPROFILE ".homeant\.seed-state"
     if (Test-Path $seedMarker) {
         Remove-Item $seedMarker -Force -ErrorAction SilentlyContinue
-    }
-    $ccSources = @(
-        (Join-Path $Root "config\custom_components"),
-        (Join-Path $Root "vendor\ha_xiaomi_home\custom_components")
-    )
-    foreach ($ccSrc in $ccSources) {
-        if (-not (Test-Path $ccSrc)) { continue }
-        foreach ($ccDir in (Get-ChildItem -Path $ccSrc -Directory)) {
-            if ($ccDir.Name.StartsWith('_')) { continue }
-            $ccTarget = Join-Path $haCc $ccDir.Name
-            if (Test-Path $ccTarget) {
-                Remove-Item $ccTarget -Recurse -Force
-                _info "deleting custom_components/$($ccDir.Name)"
-            }
-        }
     }
 }
 
@@ -599,13 +652,12 @@ function _ReplaceShippedComponents([string]$Root) {
 # by editing these files.  That is the same meaning the mode has in a published
 # tree; only the transport differs (nothing to fetch, so redeploy in place).
 #
-# Order is the whole fix, not an implementation detail:
-#   1. stop  - `start` is idempotent.  With HA still running it finds nothing
-#              to do, so the domains removed in step 2 would only come back on
-#              the next restart - possibly a day later, and looking like the
-#              redeploy silently failed.
-#   2. remove the domains this tree ships (the scan above, shared with install)
-#   3. start - `_seed_ready()` now answers false, so start copies them in.
+# Two steps, and nothing is removed here: stop, then start.  `start` prunes the
+# shipped domains and deploys them itself (homeant.py: _ensure_seed →
+# _prune_shipped_components), which puts the removal *after* its gates.  This
+# function used to delete the domains first and call start afterwards, so a gate
+# that refused - on Windows, an unregistered service without an elevated prompt -
+# left custom_components empty and never started hass.
 #
 # --no-upgrade for the same reason the install path uses it: this script is the
 # installer, and handing back to a "newer release" would replace this tree.
@@ -618,12 +670,10 @@ function _RedeploySourceTree([string]$Root) {
         _info "homeant stop ..."
         & .\homeant stop
         if ($LASTEXITCODE -ne 0) { _fatal "stop failed - fix the line above, then re-run" }
-        _ReplaceShippedComponents $Root
+        _InvalidateSeed
         _info "homeant start ..."
         & .\homeant start --no-upgrade
-        if ($LASTEXITCODE -ne 0) {
-            _fatal "start did not finish - fix the line above, then re-run: cd '$Root'; .\homeant start"
-        }
+        if ($LASTEXITCODE -ne 0) { _start_refused $LASTEXITCODE }
     } finally {
         Pop-Location
     }
@@ -905,21 +955,67 @@ function main() {
     if (-not (Test-Path -LiteralPath $launcherExe)) {
         _fatal "uv sync did not produce .venv\Scripts\homeant.exe - the homeant-launcher package is missing from the venv"
     }
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $RepoRoot 'homeant.exe') -Force
-    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'homeant.exe'))) {
+    # The launcher blocks on subprocess.call until the CLI it started returns, so
+    # it stays mapped for that whole run - and Windows refuses to overwrite a
+    # mapped image ("being used by another process").  That is not an exotic
+    # case: an install started from .\homeant has the launcher as its
+    # grandparent, and `& .\homeant start` below leaves one alive for as long as
+    # hass takes to come up.  So three steps, cheapest first:
+    #   1. identical bytes -> nothing to do (the usual upgrade)
+    #   2. copy over it
+    #   3. locked -> rename it aside, then copy into the name it vacated.  Windows
+    #      allows renaming a running image; the process keeps the old file
+    #      (homeant.exe.old) until it exits, and the next install deletes that.
+    $launcherDst = Join-Path $RepoRoot 'homeant.exe'
+    $staleOld    = Join-Path $RepoRoot 'homeant.exe.old'
+    if (Test-Path -LiteralPath $staleOld) {
+        Remove-Item -LiteralPath $staleOld -Force -ErrorAction SilentlyContinue
+    }
+    $needCopy = $true
+    if (Test-Path -LiteralPath $launcherDst) {
+        try {
+            $needCopy = (Get-FileHash -LiteralPath $launcherExe -Algorithm SHA256).Hash -ne `
+                        (Get-FileHash -LiteralPath $launcherDst -Algorithm SHA256).Hash
+        } catch {
+            # unreadable for any reason - fall through to the copy and let it
+            # report; guessing "same" here would skip a real replacement
+            $needCopy = $true
+        }
+    }
+    if ($needCopy) {
+        try {
+            [System.IO.File]::Copy($launcherExe, $launcherDst, $true)
+        } catch {
+            # Any failure gets the rename attempt, not just IOException: with
+            # [System.IO.File]::Copy the sharing violation arrives wrapped in a
+            # MethodInvocationException, so type-testing the catch would send the
+            # one case we are here for down the fatal path.
+            try {
+                # Two arguments, not three: the overwrite overload of File.Move
+                # only exists from .NET Core 3.0, and this script also runs under
+                # Windows PowerShell 5.1 (.NET Framework), where it raises
+                # MethodException.  The target was deleted above, so a plain move
+                # has nothing to overwrite.
+                [System.IO.File]::Move($launcherDst, $staleOld)
+                [System.IO.File]::Copy($launcherExe, $launcherDst, $true)
+            } catch {
+                _fatal "could not place homeant.exe at $RepoRoot - no Windows entry point would remain"
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $launcherDst)) {
         _fatal "could not place homeant.exe at $RepoRoot - no Windows entry point would remain"
     }
-    _info "homeant.exe ready"
 
     # ============================================================
     # replace the integrations this release ships
     # ============================================================
-    # Install is the step that owns versions, so it drops the seed marker and
-    # removes the domains this tree ships; `start` below then has to *copy* them
-    # from the tree just unpacked instead of merging into what is already there.
-    # The scan itself is _ReplaceShippedComponents, shared with `--upgrade` in a
-    # source tree so the two paths can never delete different sets.
-    _ReplaceShippedComponents $RepoRoot
+    # Install is the step that owns versions, so it drops the seed marker; `start`
+    # below then has to redeploy - prune the domains this tree ships and copy the
+    # ones just unpacked - instead of treating the deployment as current.  The
+    # pruning itself is start's job now (see _InvalidateSeed), so a refused start
+    # leaves the previous deployment intact.
+    _InvalidateSeed
 
     _info "homeant start ..."
     # --no-upgrade: this script has just unpacked the newest release and synced
@@ -938,7 +1034,7 @@ function main() {
     & .\homeant start --no-upgrade
     $startRc = $LASTEXITCODE
     if ($startRc -ne 0) {
-        _fatal "start did not finish - fix the line above, then re-run: cd '$here'; .\homeant start"
+        _start_refused $startRc
     }
 } # end main
 
@@ -957,19 +1053,22 @@ try {
 # bare `exit` - even `exit 0` - tears that session down and takes the console
 # window with it. The online installer only ever runs from a window the user
 # opened, so success falls through and leaves the prompt (and the log above it)
-# alive. Failures surface through the throw in _fatal, which the caller's own
-# session reports without closing anything - no key press needed.
+# alive. Failures surface through the sentinel in _fatal, which the script-level
+# trap turns into a quiet end of the script - no exception block, no key press,
+# and the red line is already on screen.
 #
-# No `exit` anywhere in this file, by design. Every real failure already throws
-# through _fatal at the call site (uv sync, homeant start), so control never
-# reaches this point with a non-zero status - the check below is belt-and-braces
-# for a future native call whose status nobody inspects. It throws instead of
-# exiting on purpose: exiting here would close the window at the exact moment
-# the user needs to read why it failed. A child process (-File, the dispatcher's
-# -Command) still gets a non-zero code, because an uncaught throw ends that
-# process with 1.
+# That is why every `exit` in this file sits behind $OwnProcess in _fatal and
+# _start_refused: when this script *is* the process, its exit code is the whole
+# report, and a throw there only adds PowerShell plumbing around a one-line
+# diagnosis. Under iex $OwnProcess is false, the exit is never taken, and the
+# trap keeps the session alive.
+#
+# Every real failure already exits/stops through _fatal at the call site (uv
+# sync, homeant start), so control never reaches this point with a non-zero
+# status - the check below is belt-and-braces for a future native call whose
+# status nobody inspects.
 # `$null -ne` first: LASTEXITCODE is unset until the first native command runs,
 # and `$null -ne 0` is true - that alone would fire on a clean early return.
 if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-    throw "installer finished with exit code $LASTEXITCODE"
+    _fatal "installer finished with exit code $LASTEXITCODE"
 }

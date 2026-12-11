@@ -38,7 +38,9 @@ info() { printf '[install] %s\n' "$*"; }
 # `| tee` therefore stays plain text on both sides and never carries escape
 # bytes into a file (which used to happen: this script coloured unconditionally).
 if [ -t 2 ]; then
-    _c_red=$(printf '\033[0;31m'); _c_off=$(printf '\033[0m')
+    # SGR 31 and 0, the same pair homeant.py paints with (RED / RESET): no
+    # compound prefix, so all three scripts emit the identical byte sequence.
+    _c_red=$(printf '\033[31m'); _c_off=$(printf '\033[0m')
 else
     _c_red=; _c_off=
 fi
@@ -46,7 +48,22 @@ err()  { printf '%s[install]%s %s\n' "$_c_red" "$_c_off" "$*" >&2; }
 # On POSIX the terminal (and its prompt, log) survives after this script exits,
 # so there is nothing to keep open - the old "press any key to close window"
 # was a Windows double-click idiom. Errors go to stderr and stay visible.
-_fatal() { err "$1"; exit 1; }
+# $2 is the command that fixes it, printed on its own indented line - the same
+# shape as install.ps1's _fatal and homeant.py's log_run. A command inside the
+# sentence gets wrapped by the console, and the half that survives is the half
+# nobody needs. `if`, not `[ -n ] &&`: under `set -e` a false test would exit
+# here with the wrong status.
+_fatal() {
+    err "$1"
+    if [ -n "${2:-}" ]; then info "      run: $2"; fi
+    exit 1
+}
+
+# `homeant start` refused and said why - its FAIL line plus the command that
+# fixes it.  This prints nothing at all: a second line, in any colour, is that
+# sentence again.  The status is the rest of the report.
+# Same text as install.ps1's _start_refused.
+_start_refused() { exit "${1:-1}"; }
 
 # Display form of a path: ~/rest when it sits under $HOME, unchanged otherwise.
 # The same rule homeant.py follows (_home_tilde) and the same spelling install.ps1
@@ -257,7 +274,13 @@ preflight() {
             info "preflight: port $port ($label) held by the homeant service - will be stopped before uv sync"
             continue
         fi
-        _fatal "port $port ($label) is already in use by something this install does not manage - stop it and re-run. HomeAnt will not take a port it does not own."
+        # Who to stop: the pid the probe already handed back, or the command
+        # that finds it when the probe could only answer "unknown".
+        case $out in
+            ''|*[!0-9]*|'unknown') fix="lsof -iTCP:$port -sTCP:LISTEN" ;;
+            *)                     fix="kill $out" ;;
+        esac
+        _fatal "port $port ($label) is already in use by something this install does not manage - stop it and re-run. HomeAnt will not take a port it does not own." "$fix"
     done
     IFS=$_pf_ifs
 
@@ -284,35 +307,21 @@ preflight() {
 # merge cannot rewrite a .py (only yaml/json have merge semantics).  A fixed
 # integration would therefore never reach a deployment that already had one.
 #
-# Two callers, one rule: the published install (bottom of this file) and
-# `--upgrade` inside a source tree.  Both end in `homeant start`, so both need
-# the same "remove what this tree ships, then let start copy it in" step - and
-# both must remove exactly the same set, which is why the scan lives here once
-# instead of being written twice and drifting.
+# The step that fixes that - remove what this tree ships, then copy it back in -
+# now lives inside `start` (homeant.py: _ensure_seed → _prune_shipped_components),
+# so it runs after every gate.  It used to live here, which is how a start that
+# refused left custom_components empty with nothing to put it back.
 #
-# Deleting rather than copying over is deliberate: copying into an existing
-# directory leaves behind files the tree no longer ships, and HA keeps
-# importing them.  Only domains named by the two shipped sources are removed -
-# a component the user added by hand is not in that list and stays put.
+# What the installer still owns is the trigger: dropping the seed marker makes
+# `_seed_ready()` answer false even when this tree's fingerprint is unchanged,
+# so "re-run the install" means "redeploy", not "nothing to do".  Deleting a
+# marker is the whole write: if start then refuses, the tree is intact and the
+# next successful start simply deploys.
 #
-# $1 is the tree to read the domain names from; the target is always
-# $HOME/.homeant/custom_components (HA_ROOT is fixed there).
-_replace_shipped_components() {
-    [ -n "${HOME:-}" ] && [ -d "${HOME}/.homeant/custom_components" ] || return 0
-    # Drop the seed marker too: it is the other thing `start` consults before
-    # deciding that its deploy already ran.
+# Same text as install.ps1.
+_invalidate_seed() {
+    [ -n "${HOME:-}" ] || return 0
     rm -f "${HOME}/.homeant/.seed-state"
-    for _sc_dir in "$1"/config/custom_components/*/ \
-                  "$1"/vendor/ha_xiaomi_home/custom_components/*/; do
-        [ -d "$_sc_dir" ] || continue
-        _sc_domain="$(basename "$_sc_dir")"
-        case "$_sc_domain" in
-            _*) continue ;;  # private helper dirs are not HA domains
-        esac
-        [ -d "${HOME}/.homeant/custom_components/$_sc_domain" ] || continue
-        rm -rf -- "${HOME}/.homeant/custom_components/$_sc_domain"
-        info "deleting custom_components/$_sc_domain"
-    done
 }
 
 # `--upgrade` in an unstamped tree.  There is no version to download - the
@@ -321,13 +330,9 @@ _replace_shipped_components() {
 # by editing these files.  That is the same meaning the mode has in a published
 # tree; only the transport differs (nothing to fetch, so redeploy in place).
 #
-# Order is the whole fix, not an implementation detail:
-#   1. stop  - `start` is idempotent.  With HA still running it finds nothing
-#              to do, so the domains removed in step 2 would only come back on
-#              the next restart - possibly a day later, and looking like the
-#              redeploy silently failed.
-#   2. remove the domains this tree ships (the scan above, shared with install)
-#   3. start - `_seed_ready()` now answers false, so start copies them in.
+# Two steps, and nothing is removed here: stop, then start.  `start` prunes the
+# shipped domains and deploys them itself, which puts the removal *after* its
+# gates - this used to delete first and call start afterwards.
 #
 # --no-upgrade for the same reason the install path uses it: this script is the
 # installer, and handing back to a "newer release" would replace this tree.
@@ -336,10 +341,9 @@ _redeploy_source_tree() {
     info "no version to download - redeploying this tree"
     info "homeant stop ..."
     ./homeant stop || _fatal "stop failed - fix the line above, then re-run"
-    _replace_shipped_components "$_here"
+    _invalidate_seed
     info "homeant start ..."
-    ./homeant start --no-upgrade ||
-        _fatal "start did not finish - fix the line above, then re-run: cd \"$_here\" && ./homeant start"
+    ./homeant start --no-upgrade || _start_refused $?
 }
 
 # --- banner ---------------------------------------------------------------
@@ -757,12 +761,12 @@ chmod +x ./homeant || _fatal "cannot set +x on ./homeant"
 # ============================================================
 # replace the integrations this release ships
 # ============================================================
-# Install is the step that owns versions, so it drops the seed marker and
-# removes the domains this tree ships; `start` below then has to *copy* them
-# from the tree just unpacked instead of merging into what is already there.
-# The scan itself is _replace_shipped_components, shared with `--upgrade` in a
-# source tree so the two paths can never delete different sets.
-_replace_shipped_components "$repo_root"
+# Install is the step that owns versions, so it drops the seed marker; `start`
+# below then has to redeploy - prune the domains this tree ships and copy the
+# ones just unpacked - instead of treating the deployment as current.  The
+# pruning itself is start's job now (see _invalidate_seed), so a refused start
+# leaves the previous deployment intact.
+_invalidate_seed
 
 info "homeant start ..."
 # --no-upgrade: this script has just unpacked the newest release and synced the
@@ -778,4 +782,4 @@ info "homeant start ..."
 # FAILED is how a good install gets reinstalled in a loop that cannot end
 # differently — so say what is actually wrong and what to do, and keep rc=1 for
 # the automation that only reads the exit code.
-./homeant start --no-upgrade || _fatal "start did not finish - fix the line above, then re-run: cd \"$_here\" && ./homeant start"
+./homeant start --no-upgrade || _start_refused $?

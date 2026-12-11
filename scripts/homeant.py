@@ -282,11 +282,8 @@ def log(msg: str) -> None:
     the two spaces keeps words like ``WARNING:`` out of it: that is prose,
     not a badge.  _COLOR is defined below but resolved at call time.
     """
-    color = "31" if msg.startswith("FAIL  ") else "33" if msg.startswith("WARN  ") else ""
-    if color and _COLOR:
-        print(f"\033[{color}m[homeant] {msg}\033[0m", flush=True)
-    else:
-        print(f"[homeant] {msg}", flush=True)
+    color = RED if msg.startswith("FAIL  ") else YELLOW if msg.startswith("WARN  ") else ""
+    print(paint(f"[homeant] {msg}", color, _COLOR), flush=True)
     _mirror_log(msg, msg.startswith("FAIL"))
 
 
@@ -313,12 +310,28 @@ _COLOR = bool(sys.stdout and sys.stdout.isatty())
 # decides whether a line also needs publishing to the platform log service.
 _INTERACTIVE = _COLOR
 
+# SGR 31/32/33 are the standard's numbers; the names are ours, because the
+# stdlib has no vocabulary for them and colorama would be a dependency for four
+# characters.  Same four names, same paint() signature as scripts/check-wheels.py
+# and scripts/dist-pack.py: each script stays self-contained (they are loaded by
+# path, not imported), but the vocabulary is one.
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RESET = "\033[0m"
+
+
+def paint(text: str, code: str, use_color: bool = True) -> str:
+    """``text`` opened with ``code`` and closed with RESET, or unchanged.
+
+    The RESET is appended only when a code was applied, so a plain line never
+    carries escape bytes into a redirected log.
+    """
+    return f"{code}{text}{RESET}" if use_color and code else text
+
 
 def log_red(msg: str) -> None:
-    if _COLOR:
-        print(f"\033[31m[homeant] {msg}\033[0m", flush=True)
-    else:
-        print(f"[homeant] {msg}", flush=True)
+    print(paint(f"[homeant] {msg}", RED, _COLOR), flush=True)
     _mirror_log(msg, True)
 
 
@@ -335,11 +348,8 @@ def log_state(label: str, msg: str) -> None:
     as a failure is how a good setup gets reinstalled in a loop that cannot end
     differently.
     """
-    color = {"SUCCESS": "32", "PENDING": "33", "FAIL": "31"}[label]
-    if _COLOR:
-        print(f"\033[{color}m[homeant] {label}: {msg}\033[0m", flush=True)
-    else:
-        print(f"[homeant] {label}: {msg}", flush=True)
+    color = {"SUCCESS": GREEN, "PENDING": YELLOW, "FAIL": RED}[label]
+    print(paint(f"[homeant] {label}: {msg}", color, _COLOR), flush=True)
     _mirror_log(f"{label}: {msg}", label == "FAIL")
 
 
@@ -1335,7 +1345,7 @@ def _install_unit() -> bool:
     else:
         old, new = _unit_tree(current), str(PROJECT_ROOT)
         if old and old != new:
-            log(_tilde_text(f"service repointed: {old} -> {new}"))
+            log("service repointed")
         else:
             log(_tilde_text(f"service: unit updated ({path})"))
 
@@ -1544,7 +1554,7 @@ def _install_plist() -> bool:
     else:
         old = _plist_tree(current)
         if old and old != str(PROJECT_ROOT):
-            log(_tilde_text(f"service repointed: {old} -> {PROJECT_ROOT}"))
+            log("service repointed")
         else:
             log(_tilde_text(f"service: plist updated ({path})"))
     return True
@@ -2402,7 +2412,7 @@ def _win_service_ensure() -> bool:
                         win32service.SERVICE_NO_CHANGE,
                         win32service.SERVICE_NO_CHANGE, bin_path,
                         None, 0, None, None, None, None)
-                    log(_tilde_text(f"service repointed: {old} -> {bin_path}"))
+                    log("service repointed")
             win32service.ChangeServiceConfig2(
                 hs, win32service.SERVICE_CONFIG_DESCRIPTION, SERVICE_DESCRIPTION)
             # Crash restart, matching Restart=on-failure + RestartSec=10 on
@@ -2474,7 +2484,7 @@ def _win_service_set_start(auto: bool) -> bool:
     is already in the requested state needs no rights at all and no SCM call.
     Changing it is the privileged half — ``ChangeServiceConfig`` needs
     ``SERVICE_CHANGE_CONFIG``, and measured on this machine a plain user gets
-    ``(5, 'OpenService', '拒绝访问')`` for that mask.  The right cannot be
+    error 5 (access denied) out of ``OpenService`` for that mask.  The right cannot be
     granted to ``IU`` either: it also allows rewriting ``ImagePath``, i.e.
     pointing a LocalSystem service at any binary.
 
@@ -3956,6 +3966,46 @@ def _install_custom_components() -> None:
             log(f"installed custom_components/{domain.name}")
 
 
+def _shipped_component_domains() -> list[str]:
+    """The integration domains this tree ships: config/ plus vendor/.
+
+    Same scan the installer used before deleting: only what we ship is ever
+    pruned, so a component the user added by hand is not in this list and keeps
+    its directory.
+    """
+    names: list[str] = []
+    for src in (PROJECT_ROOT / "config" / "custom_components",
+                PROJECT_ROOT / "vendor" / "ha_xiaomi_home" / "custom_components"):
+        if not src.is_dir():
+            continue
+        for entry in sorted(src.iterdir(), key=lambda p: p.name):
+            if entry.is_dir() and not entry.name.startswith("_") \
+                    and entry.name not in names:
+                names.append(entry.name)
+    return names
+
+
+def _prune_shipped_components() -> None:
+    """Drop the deployed copies of the shipped domains before deploying.
+
+    This is what removes files a new release no longer ships; the copy that
+    follows puts the tree's own version in place.  It lives here rather than in
+    the installer because of where it has to sit: inside _ensure_seed, i.e.
+    *after* every gate in cmd_start and only when the fingerprint says a deploy
+    is due.  The installer used to delete first and call start afterwards, so a
+    gate that refused left custom_components empty with nothing to put it back.
+    """
+    cc = HA_ROOT / "custom_components"
+    if not cc.is_dir():
+        return
+    for name in _shipped_component_domains():
+        target = cc / name
+        if not target.is_dir():
+            continue
+        shutil.rmtree(target, ignore_errors=True)
+        log(f"deleting custom_components/{name}")
+
+
 def _ensure_seed() -> None:
     """Deploy the repo seed if — and only if — the fingerprint says so.
 
@@ -3979,6 +4029,11 @@ def _ensure_seed() -> None:
                 _write_seed_keys(tpl, dst)
         return
     HA_ROOT.mkdir(parents=True, exist_ok=True)
+    # Delete before copy: the deployed domains start from the tree, not from
+    # whatever the previous release left behind.  Safe here and only here - the
+    # gates in cmd_start have all passed, and the copy below runs in the same
+    # function, so there is no failed step between the two.
+    _prune_shipped_components()
     if _CONFIG_DIR.exists():
         _deploy_config_files()
     _install_custom_components()
@@ -4611,8 +4666,8 @@ def cmd_status(args) -> int:
     elif listening and _hass_via_service():
         log("hass: running (via service)")
     else:
-        all_ok = False
         if listening:
+            all_ok = False
             log(f"FAIL  hass: not running — port {PORT} held by another process")
         else:
             # A live pid with no bound port is not "there is nothing here": it
@@ -4623,10 +4678,16 @@ def cmd_status(args) -> int:
             # only the wording tells the two states apart.
             booting = _ha_instance()
             if booting:
+                all_ok = False
                 log(f"FAIL  hass: not running — PID {booting} is up but "
                     f"port {PORT} is not bound yet")
             else:
-                log("FAIL  hass: not running")
+                # A stopped home is a state, not a fault: `status` asks "is it
+                # serving?", and "no" is the honest answer to that question.
+                # WARN without touching the exit code, exactly like the mqtt and
+                # oauth lines below — a script running `status` on an
+                # intentionally stopped home must not read it as breakage.
+                log("WARN  hass: not running")
 
     # The supervisor's state, and deliberately short: three states plus one
     # suffix.  The suffix says autostart is unambiguously off — a choice the
@@ -5077,8 +5138,9 @@ def _run_foreground() -> int:
         log_run(_cmd("stop"))
         return 1
     if port_in_use(PORT):
-        log_state("FAIL", f"port {PORT} is already in use by another program — "
-                          f"stop it first, a second instance would fail its bind")
+        why, fix = _port_conflict(PORT)
+        log_state("FAIL", why)
+        log_run(fix)
         return 1
 
     hb = hass_bin()
@@ -5233,6 +5295,58 @@ def _run_foreground() -> int:
     return rc
 
 
+def _privilege_refusal() -> bool:
+    """True when the answer to this start is a refusal, before anything moves.
+
+    Windows only, and there are three shapes of it, all HKLM writes an
+    unprivileged prompt cannot make:
+
+      * no registration at all - creating the service needs the right;
+      * registered but set to start on demand - turning autostart on does too,
+        and `start` promises to survive a reboot.  Bringing hass up first and
+        then admitting autostart stays off is the half-success that makes
+        `start` and `disable` disagree about what "done" means;
+      * registered but pointing somewhere else - repointing it (ImagePath, or
+        the Environment values the service runs with) is the same kind of write.
+        Without this shape the flow reached
+        ``OpenSCManager(SC_MANAGER_CREATE_SERVICE)`` and answered a plain
+        ``start`` with pywin32's raw error 5 (access denied) instead of a
+        diagnosis.
+
+    Called at the very top of cmd_start, ahead of the version hand-over: that
+    hand-over stops hass, and a refusal arriving after the stop has already
+    cost the user their running home for nothing.  Measured on this machine:
+    `start` → "installing 0.1.5" → hass stopped → the identical "the service is
+    set to start on demand" the gate could have said in the first second.
+    """
+    if _service_kind() != "service" or _is_admin():
+        return False
+    msg = None
+    if not _service_registered():
+        msg = "this needs an administrator prompt"
+    elif _win_service_installed() and _win_reg_value("Start") not in (None, "2"):
+        # A missing value means "could not read", not "needs fixing", so it
+        # never blocks a start.
+        msg = ("the service is set to start on demand — "
+               "this needs an administrator prompt")
+    elif _win_service_installed() and (
+            _win_reg_value("ImagePath") not in (None, _win_service_bin_path())
+            or not _win_service_home_ok()):
+        # None means "could not read" here too - only a value we can compare and
+        # that disagrees is a reason to refuse.
+        msg = ("the service registration is out of date — "
+               "this needs an administrator prompt")
+    if msg is None:
+        return False
+    # The FAIL line names the condition, so the hint is only the plain relative
+    # command - the one thing to paste once elevated.  A trailing "(from an
+    # elevated prompt)" would be copied along with the command and break it, so
+    # it stays out of the run: line.
+    log_state("FAIL", msg)
+    log_run(_cmd("start"))
+    return True
+
+
 def cmd_start(args) -> int:
     """Start hass, first bringing the install up to date.
 
@@ -5261,6 +5375,21 @@ def cmd_start(args) -> int:
     # host are long-lived children whose failure the user reads in a log, and
     # gating them would trade one confusing symptom for a crash loop.
     if _log_ownership(_ownership_problem(), "FAIL"):
+        return 1
+
+    # The privilege gate, ahead of everything that hands over or writes: it is
+    # the one verdict that decides whether *this* start can succeed at all, and
+    # everything below it is destructive.  The hand-over to the installer stops
+    # hass before calling start again, so asking later means a plain `start`
+    # brought a healthy home down on its way to the same refusal - measured on
+    # this machine: `start` → "installing 0.1.5" → hass stopped → the identical
+    # "needs an administrator prompt" the gate would have said in the first
+    # second.
+    #
+    # It also sits ahead of `--reinstall`, for the same reason: an explicit
+    # re-install still ends in this gate, and the honest answer is a refusal,
+    # not a stopped service.
+    if _privilege_refusal():
         return 1
 
     # Version check comes first: a newer release may ship a different
@@ -5326,22 +5455,10 @@ def cmd_start(args) -> int:
     if svc == "systemd-user" and not _linger_ensure():
         return 1
 
-    # Windows has a gate of the same shape for a different reason: the
-    # registration lives in HKLM, so creating it needs administrator rights, and
-    # an unattended `start` can never answer a UAC dialog.  Say it before
-    # anything is touched — the files are already in place at this point, and
-    # re-running the same command from an elevated prompt is the whole fix.
-    if svc == "service" and not _service_registered() and not _is_admin():
-        # The FAIL line already names the condition, so the hint is only the
-        # plain relative command — the one thing to paste once elevated.  A
-        # trailing "(from an elevated prompt)" would be copied along with the
-        # command and break it, so it stays out of the run: line.  An absolute
-        # path or a Start-Process incantation is harder to retype than to
-        # remember, and this process still cannot elevate itself without
-        # blocking on a prompt, which the design forbids everywhere.
-        log_state("FAIL", "this needs an administrator prompt")
-        log_run(_cmd("start"))
-        return 1
+    # The Windows privilege gate already ran at the top of this function, before
+    # the version hand-over could stop a running home on its way to it - see
+    # _privilege_refusal.  Nothing to repeat here: reaching this line means the
+    # gate passed (registered, or elevated, or not a service host).
 
     # An elevated `start` is the only moment this user can reach the SCM, so
     # spend it on the one setting an upgrade cannot reach.  A service registered
@@ -5356,21 +5473,13 @@ def cmd_start(args) -> int:
     if svc == "service" and _is_admin():
         _win_ensure_crash_recovery()
 
-    # Windows counterpart of the autostart gate above, for a platform where the
-    # change needs a right this prompt may not hold.  Two facts decide it: the
-    # registry says the service is demanded-only (free to read), and this prompt
-    # is not elevated.  Failing here is the point — bringing hass up first and
-    # then admitting autostart stays off would be the half-success that makes
-    # `start` and `disable` disagree about what "done" means.  A missing value
-    # means "could not read", not "needs fixing", so it never blocks a start.
-    if svc == "service" and _win_service_installed():
-        start_type = _win_reg_value("Start")
-        if start_type not in (None, "2"):
-            if not _is_admin():
-                log_state("FAIL", "the service is set to start on demand — "
-                                  "this needs an administrator prompt")
-                log_run(_cmd("start"))
-                return 1
+    # The Windows refusals - unregistered, and registered-but-demanded-only -
+    # already ran at the top of this function, before the hand-over could stop a
+    # running home on its way to them (see _privilege_refusal).  What is left
+    # here is the *repair*, and only an elevated prompt can do it: turn the
+    # autostart flag on for an install whose registration is demanded-only.
+    if svc == "service" and _is_admin() and _win_service_installed():
+        if _win_reg_value("Start") not in (None, "2"):
             if not _win_service_set_start(True):
                 return 1
 
@@ -5523,9 +5632,9 @@ def cmd_start(args) -> int:
     # `start`-only path, and it runs before the seed and the auth provisioning
     # touch anything.
     if port_in_use(PORT):
-        log_state("FAIL", f"port {PORT} is already in use by another program — "
-                          f"stop that one")
-        log_run(_cmd("start"))
+        why, fix = _port_conflict(PORT)
+        log_state("FAIL", why)
+        log_run(fix)
         return 1
 
     # Deploy the repo seed while hass is down (copy-or-merge per file; storage
@@ -7618,6 +7727,95 @@ def _listener_pids(port: int) -> set[int]:
     return found
 
 
+def _netstat_pids(port: int) -> set[int]:
+    """PIDs listening on ``port`` from netstat, for sockets psutil cannot name.
+
+    psutil only reports a pid for processes the caller may see, and a Windows
+    service running as SYSTEM comes back with pid=None — measured on this
+    machine, 8123 under the ``homeant`` service is exactly that.  netstat -ano
+    is a core binary and prints the owning pid regardless of the account.
+    """
+    try:
+        proc = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    found: set[int] = set()
+    for line in proc.stdout.splitlines():
+        f = line.split()
+        if (
+            len(f) >= 5
+            and f[0].upper() == "TCP"
+            and f[3].upper() == "LISTENING"
+            and f[1].endswith(f":{port}")
+        ):
+            try:
+                found.add(int(f[-1]))
+            except ValueError:
+                pass
+    return found
+
+
+def _port_owner(port: int) -> tuple[int, str] | None:
+    """``(pid, process name)`` of a listener on ``port``, or None.
+
+    Only the sentence needs this: the pid is what makes the message actionable.
+    psutil answers first because it also names the process; on Windows netstat
+    fills in the pid when psutil can see the socket but not its owner (a service
+    under SYSTEM).  An empty answer is not an error — the caller falls back to
+    the probe command instead of a stop command.
+    """
+    pids = _listener_pids(port)
+    if not pids and IS_WIN:
+        pids = _netstat_pids(port)
+    if not pids:
+        return None
+    pid = sorted(pids)[0]
+    name = "?"
+    try:
+        import psutil
+
+        name = psutil.Process(pid).name()
+        # install.ps1 gets the name from Get-Process, which drops the suffix;
+        # the same failure should read the same way on both sides.
+        if name.lower().endswith(".exe"):
+            name = name[:-4]
+    except Exception:
+        pass
+    return pid, name
+
+
+def _port_conflict(port: int, label: str = "Home Assistant HTTP") -> tuple[str, str]:
+    """``(sentence, command)`` for a port this tree does not own.
+
+    One shape for all three scripts: the sentence names who holds the port, and
+    the indented line is the command that frees it — install.ps1 and install.sh
+    print the same pair.  What this replaced said "stop that one" after a
+    `homeant start` had already failed, or printed `run: homeant start` directly
+    under it: the retry the reader had just run.  A hint that repeats the
+    command that failed is not a hint.
+    """
+    owner = _port_owner(port)
+    if owner is None:
+        probe = (
+            f"netstat -ano | findstr :{port}" if IS_WIN
+            else f"lsof -iTCP:{port} -sTCP:LISTEN"
+        )
+        return (
+            f"port {port} ({label}) is already in use by another program — "
+            f"stop it and re-run. HomeAnt will not take a port it does not own.",
+            probe,
+        )
+    pid, name = owner
+    stop = f"Stop-Process -Id {pid}" if IS_WIN else f"kill {pid}"
+    return (
+        f"port {port} ({label}) is already in use by PID {pid} ({name}) — "
+        f"stop it and re-run. HomeAnt will not take a port it does not own.",
+        stop,
+    )
+
+
 def _ancestor_of(pid: int, anchor: int) -> bool:
     """True when ``anchor`` is ``pid`` itself or one of its ancestors.
 
@@ -9139,9 +9337,41 @@ Typical workflow:
     return rc
 
 
-if __name__ == "__main__":
+def run_cli(entry=main) -> int:
+    """Run ``entry`` and turn an unexpected failure into one red line.
+
+    A traceback is the right thing for the person who wrote the line and the
+    wrong thing for the person reading `homeant start`: it buries the sentence
+    that says what to do.  The contract is the same one install.ps1 keeps with
+    its trap and dist-pack.py with its handler — correct diagnoses print one
+    line, crashes print one line, and the traceback is behind HOMEANT_DEBUG for
+    whoever is actually debugging.
+
+    SystemExit passes through untouched: every `log_state("FAIL", ...)` path
+    already printed its own verdict and chose its own code.
+    """
     try:
-        sys.exit(main())
+        return entry()
     except KeyboardInterrupt:
         sys.stderr.write("\n[cancelled]\n")
-        sys.exit(130)
+        return 130
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log_red(f"FAIL: {type(exc).__name__}: {exc}")
+        if _debug_requested():
+            import traceback
+
+            traceback.print_exc()
+        else:
+            log("      re-run with HOMEANT_DEBUG=1 to see the traceback")
+        return 1
+
+
+def _debug_requested() -> bool:
+    """HOMEANT_DEBUG=1 (or any value but 0/empty) asks for the traceback."""
+    return os.environ.get("HOMEANT_DEBUG", "").strip() not in ("", "0")
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli())

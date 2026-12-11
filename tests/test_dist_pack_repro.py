@@ -106,6 +106,98 @@ def test_a_malformed_value_is_refused(packer, monkeypatch):
     assert "SOURCE_DATE_EPOCH" in str(err.value)
 
 
+# ── the tree must be committed ──────────────────────────────────────────────
+
+def _repo_with_one_commit(root: Path) -> Path:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for key, value in (("user.email", "e2e@example.com"), ("user.name", "e2e"),
+                       ("commit.gpgsign", "false")):
+        subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "one"], check=True)
+    return root
+
+
+def test_a_clean_tree_reports_no_changes(packer, tmp_path):
+    repo = _repo_with_one_commit(tmp_path / "clean")
+    assert packer.working_tree_changes(repo) == []
+
+
+def test_an_edited_file_is_a_change(packer, tmp_path):
+    repo = _repo_with_one_commit(tmp_path / "edited")
+    (repo / "a.txt").write_text("b\n", encoding="utf-8")
+    assert any("a.txt" in line for line in packer.working_tree_changes(repo))
+
+
+def test_a_staged_file_is_a_change(packer, tmp_path):
+    """Staged is still uncommitted: HEAD does not contain those bytes."""
+    repo = _repo_with_one_commit(tmp_path / "staged")
+    (repo / "b.txt").write_text("new\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "b.txt"], check=True)
+    assert any("b.txt" in line for line in packer.working_tree_changes(repo))
+
+
+def test_an_untracked_file_is_a_change(packer, tmp_path):
+    """collect_files() walks the working tree, so an untracked file lands in the
+    zip even though the name says it dates from HEAD."""
+    repo = _repo_with_one_commit(tmp_path / "untracked")
+    (repo / "c.txt").write_text("new\n", encoding="utf-8")
+    assert any(line.startswith("??") for line in packer.working_tree_changes(repo))
+
+
+def test_a_dirty_tree_refuses_to_pack_and_names_the_files(packer, tmp_path):
+    repo = _repo_with_one_commit(tmp_path / "refuse")
+    (repo / "a.txt").write_text("b\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as err:
+        packer.refuse_if_dirty(repo)
+    message = str(err.value)
+    assert "commit everything" in message
+    assert "a.txt" in message
+
+
+def test_a_clean_tree_packs_past_the_gate(packer, tmp_path):
+    repo = _repo_with_one_commit(tmp_path / "pass")
+    packer.refuse_if_dirty(repo)  # no raise
+
+
+def test_a_vanished_git_is_not_an_error(packer, monkeypatch, tmp_path):
+    """No git, not a checkout: entry_epoch() is the one that speaks, so this
+    check must stay silent instead of guessing "clean" or "dirty"."""
+    monkeypatch.setattr(packer.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    assert packer.working_tree_changes(tmp_path) is None
+
+
+# ── a refusal looks like a refusal ──────────────────────────────────────────
+
+def test_paint_stays_plain_when_colour_is_off(packer):
+    """CI captures stderr as a pipe; an escape sequence there is mojibake in
+    every log it lands in."""
+    assert packer.paint("ERROR: x", packer.RED, False) == "ERROR: x"
+
+
+def test_paint_wraps_the_line_on_a_console(packer):
+    assert packer.paint("ERROR: x", packer.RED, True) == f"{packer.RED}ERROR: x{packer.RESET}"
+
+
+def test_an_empty_code_never_leaves_a_stray_reset(packer):
+    """``log()`` paints plain lines with code="" — those must not end in RESET."""
+    assert packer.paint("[homeant] plain", "", True) == "[homeant] plain"
+
+
+def test_the_refusal_is_red_and_still_readable(packer, tmp_path, monkeypatch):
+    """The colour is presentation; the text has to survive for tests, wrappers
+    and anyone reading a captured exit message."""
+    repo = _repo_with_one_commit(tmp_path / "red")
+    (repo / "a.txt").write_text("b\n", encoding="utf-8")
+    monkeypatch.setattr(packer, "_COLOR", True)
+    with pytest.raises(SystemExit) as err:
+        packer.refuse_if_dirty(repo)
+    message = str(err.value)
+    assert message.startswith(packer.RED) and message.endswith(packer.RESET)
+    assert "commit everything" in message
+
+
 # ── the bytes ───────────────────────────────────────────────────────────────
 
 def test_the_same_tree_packs_to_the_same_bytes(packer, tmp_path):
@@ -207,7 +299,10 @@ def test_each_installer_is_written_twice_with_the_same_bytes(packer, tmp_path):
         repo, "9.9.9", out, "588ba06a" + "0" * 56)
 
     assert fixed == ["install.ps1", "install.sh"]
-    assert pinned == ["install-9.9.9-588ba06a.ps1", "install-9.9.9-588ba06a.sh"]
+    assert pinned == [
+        "install-9.9.9-588ba06a.ps1.bak",
+        "install-9.9.9-588ba06a.sh.bak",
+    ]
     for plain, alias in zip(fixed, pinned):
         assert (out / alias).read_bytes() == (out / plain).read_bytes()
         text = (out / alias).read_text(encoding="utf-8")
@@ -223,6 +318,16 @@ def test_the_pinned_installer_carries_the_same_tag_as_the_zip(packer):
     tag = digest[: packer.TAG_LEN]
     assert packer.arc_name("0.1.1", digest) == f"HomeAnt-0.1.1-{tag}.zip"
     assert packer.versioned_name("0.1.1", digest, ".sh") == \
-        f"install-0.1.1-{tag}.sh"
+        f"install-0.1.1-{tag}.sh.bak"
     assert packer.versioned_name("0.1.1", digest, ".ps1") == \
-        f"install-0.1.1-{tag}.ps1"
+        f"install-0.1.1-{tag}.ps1.bak"
+
+
+def test_the_pinned_copy_does_not_look_runnable(packer):
+    """The suffix is the warning: same bytes as the entry point, but "install-
+    <version>-<tag>.ps1" reads as "run me" and a pinned build stamps a fixed
+    version into whatever it installs."""
+    digest = hashlib.sha256(b"x").hexdigest()
+    name = packer.versioned_name("0.1.1", digest, ".ps1")
+    assert name.endswith(".ps1.bak")
+    assert not name.endswith(".ps1")

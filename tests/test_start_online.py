@@ -82,6 +82,10 @@ def rec(cli, monkeypatch):
         return "uv reports the environment as outdated"
 
     monkeypatch.setattr(cli, "_ownership_problem", lambda: None)
+    # The privilege gate is answered "pass" here: these cases measure which
+    # stage runs, and on a real Windows host it would refuse before any of them.
+    # Its own ordering is pinned in test_installer_tree.
+    monkeypatch.setattr(cli, "_privilege_refusal", lambda: False)
     monkeypatch.setattr(cli, "_check_newer_version", probe)
     monkeypatch.setattr(cli, "_run_installer", installer)
     monkeypatch.setattr(cli, "_deps_why", deps)
