@@ -17,8 +17,8 @@ AI Agent ──MCP Client──▶ Home Assistant (HomeAnt.local:8123)
 
 ## Install
 
-One-shot online bootstrap — it unpacks the source package into `~/homeant`,
-syncs the venv, then hands over to `homeant start`:
+One-shot online bootstrap — it sets up `~/homeant` and its venv, then hands
+over to `homeant start`:
 
 ```powershell
 # Windows (PowerShell)
@@ -29,6 +29,11 @@ irm https://dl.homeant.cn/core/install.ps1 | iex
 # Linux / macOS
 curl -fsSL https://dl.homeant.cn/core/install.sh | sh
 ```
+
+Handing this to an AI agent? Give it the contract instead of instructions:
+<https://dl.homeant.cn/core/guide.md>. It installs online (never clones),
+verifies with `homeant status --json`, and reports back in a fixed shape. The
+same text also lands in `~/homeant` as `guide.md`.
 
 From then on everything goes through the `homeant` command in `~/homeant`:
 
@@ -43,9 +48,9 @@ post-start work runs as two gates — Xiaomi OAuth, then the MCP config — and 
 unsatisfied gate stops the run before the next one. Re-running `homeant start`
 re-checks everything and resumes where you left off. Each run ends with
 `SUCCESS` / `PENDING` / `FAIL`; the MCP config block opens the final `SUCCESS`
-block, so nothing scrolls past what you copy. If the source tree is incomplete
-(missing `core/` or `vendor/`), the online installer auto-downloads the full
-package and overwrites — no manual submodule init, no extra steps.
+block, so nothing scrolls past what you copy. If the installed tree is
+incomplete (missing `core/` or `vendor/`), the online installer fetches what is
+missing and overwrites — no manual submodule init, no extra steps.
 
 ## Daily Commands
 

@@ -4620,13 +4620,267 @@ def _log_ownership(problem: tuple[str, str] | None, level: str) -> bool:
     return True
 
 
+STATUS_SCHEMA = 1
+
+
+def _service_facts() -> dict:
+    """The supervisor's state as data: kind, installed, state, autostart.
+
+    Only the *words* differ from the human `service:` line.  Every value comes
+    from the same predicate that line reads, so the two views cannot disagree
+    while carrying their own wording.
+    """
+    kind = _service_kind()
+    facts = {"kind": kind, "installed": False, "state": "unknown",
+             "autostart": _autostart_state()}
+    if kind == "service":
+        facts["installed"] = _win_service_installed()
+        if facts["installed"]:
+            facts["state"] = ("running" if _win_service_state() == "running"
+                              else "stopped")
+    elif kind == "launchd":
+        facts["installed"] = UNIT_PATH.exists()
+        if facts["installed"]:
+            state, _main = _launchd_info()
+            facts["state"] = "running" if state == "running" else "stopped"
+    elif kind == "systemd-user":
+        facts["installed"] = UNIT_PATH.exists()
+        if facts["installed"]:
+            r = _systemctl("is-active", SERVICE_NAME)
+            state = ((r.stdout or "").strip() if r is not None else "") or "inactive"
+            facts["state"] = "running" if state == "active" else "stopped"
+    return facts
+
+
+def _port_listening(port: int) -> bool:
+    """Is anything LISTENing on *port*?  Answered from the socket table.
+
+    `port_in_use` asks the same question by connecting, and on Windows a refused
+    connect costs 2.04s per address (it walks the local list) — that is a fine
+    price for a *gate*, which acts on the answer, but `status` asks twice on
+    every run and a stretch of silence there reads as a hung command.  The table
+    answers in 2ms over the same sockets.
+
+    Never guesses: any failure (no psutil, no permission to enumerate) falls
+    back to the connect probe, which is the older, slower, certain path.
+    """
+    try:
+        import psutil
+    except Exception:                               # noqa: BLE001 - optional speed-up
+        return port_in_use(port)
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if (conn.status == psutil.CONN_LISTEN and conn.laddr
+                    and conn.laddr.port == port):
+                return True
+        return False
+    except Exception:                               # noqa: BLE001 - optional speed-up
+        return port_in_use(port)
+
+
+def _status_snapshot() -> tuple[dict, int]:
+    """The same facts `status` prints, shaped for a program. Returns (doc, rc).
+
+    Written for agents, so it answers two questions the human lines only imply:
+    "is anything broken" (``ok``, the single bit to branch on) and "is there
+    something only a person can do" (``needs_human``).  Everything else is
+    detail for the report.
+
+    Leveling follows the human path exactly, which is the point — an agent that
+    restarted a service because a WARN looked alarming would be acting on a
+    state this program considers intentional:
+
+      * ``fail``  - breaks serving, or blocks the deployment (rc=1)
+      * ``warn``  - a state to report, never a reason to retry a command
+      * ``ok``    - the check passed
+
+    ``dlna`` is optional throughout: HomeAnt serves fully without a renderer,
+    so a missing speaker can never set ``ok`` false — it is a preference, and
+    it earns a ``needs_human`` entry only because enrolling one takes a tap in
+    the Mi Home app.
+    """
+    checks: list[dict] = []
+
+    def note(name: str, level: str, detail: str) -> None:
+        checks.append({"name": name, "level": level, "detail": detail})
+
+    # --- home -----------------------------------------------------------
+    home_ok = HA_ROOT.exists()
+    note("home", "ok" if home_ok else "fail",
+         _home_tilde(HA_ROOT) if home_ok else f"missing: {_home_tilde(HA_ROOT)}")
+
+    seed_ok = True
+    if home_ok and not _seed_present():
+        seed_ok = False
+        note("configuration", "fail",
+             f"missing under {_home_tilde(HA_ROOT)}")
+    else:
+        note("configuration", "ok", "configuration.yaml present")
+
+    # A permission problem is a WARN, exactly as in the human path: the home may
+    # be serving perfectly right now, and only the next write will notice.
+    problem = _ownership_problem()
+    if problem:
+        note("ownership", "warn", problem[0] if isinstance(problem, tuple) else str(problem))
+    else:
+        note("ownership", "ok", "owned by this user")
+
+    # --- hass -----------------------------------------------------------
+    listening = _port_listening(PORT)
+    pid = _ha_instance() if listening else None
+    via_service = bool(listening and not pid and _hass_via_service())
+    hass_running = bool(pid) or via_service
+    owner = None
+    if hass_running:
+        note("hass", "ok", f"running (PID {pid})" if pid else "running (via service)")
+    elif listening:
+        holders = sorted(_listener_pids(PORT))
+        owner = holders[0] if holders else None
+        note("hass", "fail",
+             f"port {PORT} held by {'PID ' + str(owner) if owner else 'another process'}")
+    else:
+        booting = _ha_instance()
+        if booting:
+            note("hass", "fail", f"PID {booting} is up but {PORT} is not bound yet")
+        else:
+            # A stopped home is a state, not a fault - same as the human line.
+            note("hass", "warn", "not running")
+
+    service = _service_facts()
+    note("service", "ok", f"{service['kind']}: {service['state']}")
+
+    # --- broker ---------------------------------------------------------
+    mqtt_conf = _mqtt_conf()
+    mqtt_port = mqtt_conf["port"]
+    broker = {"running": False, "pid": None, "port": mqtt_port}
+    gate = _mqtt_gate()
+    mqtt_listening = _port_listening(mqtt_port)
+    if gate:
+        note("mqtt", "fail", gate)
+    elif not mqtt_listening:
+        # Nothing listens, so no process can be ours.  `_mqtt_pid` would still
+        # walk every process on the box (measured 5.62s) to reach the same "no"
+        # the socket table already answered in 2ms.
+        note("mqtt", "warn" if hass_running else "ok", "not running")
+    else:
+        mqtt_pid = _mqtt_pid()
+        if mqtt_pid:
+            broker["running"], broker["pid"] = True, mqtt_pid
+            note("mqtt", "ok", f"running (PID {mqtt_pid}, port {mqtt_port})")
+        else:
+            holders = sorted(_listener_pids(mqtt_port))
+            note("mqtt", "warn",
+                 f"port {mqtt_port} served by "
+                 f"{'PID ' + str(holders[0]) if holders else 'another program'}")
+
+    # --- setup / oauth ---------------------------------------------------
+    setup_pending = not _xiaomi_already_configured()
+    if setup_pending:
+        oauth_state = "not_configured"
+        if XIAOMI_FLOW_FILE.exists():
+            oauth_state = _xiaomi_flow_state()
+        note("oauth", "warn", f"xiaomi_home {oauth_state}")
+    else:
+        oauth_state = "configured"
+        note("oauth", "ok", "xiaomi_home configured")
+
+    # --- mcp -------------------------------------------------------------
+    mcp = {"ready": False,
+           "url": f"http://{MCP_HOSTNAME}:{PORT}/api/mcp",
+           "token_path": _home_tilde(MCP_TOKEN_FILE)}
+    if hass_running and not setup_pending:
+        try:
+            mcp_ok, mcp_msg = _mcp_diag()
+        except Exception as e:                      # noqa: BLE001 - never break status
+            mcp_ok, mcp_msg = False, f"probe failed ({type(e).__name__})"
+        mcp["ready"] = mcp_ok
+        mcp["detail"] = mcp_msg
+        note("mcp", "ok" if mcp_ok else "warn", mcp_msg)
+    else:
+        note("mcp", "warn", "not checked (needs hass and a finished setup)")
+
+    # --- dlna (optional, never a verdict) --------------------------------
+    dlna = {"optional": True, "default_speaker": None}
+    if hass_running and not setup_pending:
+        tok = _cached_mcp_token()
+        if tok:
+            try:
+                dlna["default_speaker"] = (
+                    _dlna_default_speaker(tok, f"http://127.0.0.1:{PORT}") or None)
+            except Exception:                       # noqa: BLE001 - optional by design
+                dlna["default_speaker"] = None
+    note("dlna", "ok" if dlna["default_speaker"] else "warn",
+         dlna["default_speaker"] or "no renderer enrolled (optional)")
+
+    # --- what a person has to do -----------------------------------------
+    needs_human: list[dict] = []
+    reason = _privilege_refusal_reason()
+    if reason:
+        needs_human.append({
+            "id": "elevation",
+            "why": reason,
+            "run": (f'Start-Process powershell -Verb RunAs -ArgumentList '
+                    f"'-NoProfile','-Command','cd \"{PROJECT_ROOT}\"; .\\homeant start'"),
+            "expect": "[homeant] SUCCESS",
+        })
+    if setup_pending:
+        needs_human.append({
+            "id": "xiaomi_oauth",
+            "why": "xiaomi_home needs a browser login before the speaker works",
+            "run": _cmd("start"),
+            "open": f"http://{MCP_HOSTNAME}:{PORT}",
+            "expect": "oauth.xiaomi_home is configured",
+        })
+    if dlna["default_speaker"] is None and hass_running and not setup_pending:
+        needs_human.append({
+            "id": "dlna",
+            "optional": True,
+            "why": "no DLNA renderer is enrolled - enable DLNA in the Mi Home app",
+            "run": _cmd("status"),
+            "expect": "dlna.default_speaker is not null",
+        })
+
+    doc = {
+        "schema": STATUS_SCHEMA,
+        "ok": not any(c["level"] == "fail" for c in checks),
+        "version": _local_version() or "unknown",
+        "home": _home_tilde(HA_ROOT),
+        # Where *this tree* lives.  An agent that installed one line ago did not
+        # choose the directory and cannot look it up: `homeant` is not on PATH,
+        # so this field is the only reliable way for it to call the next
+        # command.  Reports itself, rather than relying on a convention.
+        "tree": _home_tilde(PROJECT_ROOT),
+        "port": PORT,
+        "service": service,
+        "hass": {"running": hass_running, "pid": pid, "port": PORT,
+                 "port_owner": owner},
+        "broker": broker,
+        "mcp": mcp,
+        "oauth": {"xiaomi_home": oauth_state},
+        "dlna": dlna,
+        "checks": checks,
+        "needs_human": needs_human,
+    }
+    return doc, (0 if doc["ok"] else 1)
+
+
 def cmd_status(args) -> int:
     """Health check.  Normal lines carry no marker; a marker means trouble.
 
     Only FAIL / WARN are prefixed.  A passing check needs no badge — the
     absence of one is the pass signal — and that keeps every healthy line in
     the same plain ``key: value`` shape as the rest of the CLI's output.
+
+    ``--json`` prints the same facts as one document and nothing else: no
+    banner, no markers.  It exists for agents, which read ``ok`` and
+    ``needs_human`` instead of parsing these sentences — the two views share
+    predicates, not wording.
     """
+    if getattr(args, "json", False):
+        doc, rc = _status_snapshot()
+        print(json.dumps(doc, ensure_ascii=False, indent=2), flush=True)
+        return rc
+
     checks = [
         ("HA_ROOT", HA_ROOT.exists(), _home_tilde(HA_ROOT)),
     ]
@@ -5295,6 +5549,33 @@ def _run_foreground() -> int:
     return rc
 
 
+def _privilege_refusal_reason() -> str | None:
+    """The sentence `start` would refuse with, or None when it may proceed.
+
+    Split from ``_privilege_refusal`` so the gate can be *asked* without being
+    *triggered*: `status --json` needs the same verdict to build its
+    ``needs_human`` entry, and calling the announcing half would print a FAIL
+    line into the middle of a JSON document.  One predicate, two readers.
+    """
+    if _service_kind() != "service" or _is_admin():
+        return None
+    if not _service_registered():
+        return "this needs an administrator prompt"
+    if _win_service_installed() and _win_reg_value("Start") not in (None, "2"):
+        # A missing value means "could not read", not "needs fixing", so it
+        # never blocks a start.
+        return ("the service is set to start on demand — "
+                "this needs an administrator prompt")
+    if _win_service_installed() and (
+            _win_reg_value("ImagePath") not in (None, _win_service_bin_path())
+            or not _win_service_home_ok()):
+        # None means "could not read" here too - only a value we can compare and
+        # that disagrees is a reason to refuse.
+        return ("the service registration is out of date — "
+                "this needs an administrator prompt")
+    return None
+
+
 def _privilege_refusal() -> bool:
     """True when the answer to this start is a refusal, before anything moves.
 
@@ -5319,23 +5600,7 @@ def _privilege_refusal() -> bool:
     `start` → "installing 0.1.5" → hass stopped → the identical "the service is
     set to start on demand" the gate could have said in the first second.
     """
-    if _service_kind() != "service" or _is_admin():
-        return False
-    msg = None
-    if not _service_registered():
-        msg = "this needs an administrator prompt"
-    elif _win_service_installed() and _win_reg_value("Start") not in (None, "2"):
-        # A missing value means "could not read", not "needs fixing", so it
-        # never blocks a start.
-        msg = ("the service is set to start on demand — "
-               "this needs an administrator prompt")
-    elif _win_service_installed() and (
-            _win_reg_value("ImagePath") not in (None, _win_service_bin_path())
-            or not _win_service_home_ok()):
-        # None means "could not read" here too - only a value we can compare and
-        # that disagrees is a reason to refuse.
-        msg = ("the service registration is out of date — "
-               "this needs an administrator prompt")
+    msg = _privilege_refusal_reason()
     if msg is None:
         return False
     # The FAIL line names the condition, so the hint is only the plain relative
@@ -9259,7 +9524,12 @@ Typical workflow:
                     "(start turns it back on)", cmd_disable),
         ("logs", "Stream hass logs", cmd_logs),
     ]:
-        add(name, help_text, func)
+        p = add(name, help_text, func)
+        if name == "status":
+            # Machine-readable twin of the same checks, for agents: they branch
+            # on `ok` and `needs_human` instead of matching the sentences.
+            # Hidden like the other internal switches - guide.md documents it.
+            p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     # No prompt, no --yes and no --keep-data: typing the verb *is* the decision.
     # The guard rails refuse automatically
@@ -9287,7 +9557,11 @@ Typical workflow:
     # Every command opens with the same two lines the help screen opens with
     # (see `banner`). Printed, not logged: the banner has no severity marker, so
     # log() would only re-add the prefix the second line already carries.
-    print(banner(), flush=True)
+    # `status --json` is one machine-readable document, so the banner is the
+    # first thing a parser would choke on - it is the one command that gets
+    # nothing but its own output.
+    if not getattr(args, "json", False):
+        print(banner(), flush=True)
 
     # `start` reads homeant.cfg (USERNAME/PASSWORD/XIAOMI_*).  Everything
     # else (stop/status/logs) only touches PID file, HA_ROOT, or subprocess
@@ -9375,3 +9649,4 @@ def _debug_requested() -> bool:
 
 if __name__ == "__main__":
     sys.exit(run_cli())
+

@@ -209,6 +209,12 @@ INCLUDE_PATHS = [
     "pyproject.toml",
     "uv.lock",
     "README.md",
+    # Agent-facing contract, English only. Two copies on purpose, for two
+    # readers: the copy inside the zip is what an agent re-reads on a machine
+    # that is already installed, and dist/guide.md is what /core/guide.md
+    # serves to an agent that has installed nothing yet.  Both are cut from
+    # this one file at pack time, so they cannot disagree.
+    "guide.md",
     "TERMS.md",
     # Runtime file only. The rest of scripts/ is build tooling: dist-pack.py
     # never runs on a user's machine, and the two installers are upload
@@ -718,6 +724,38 @@ def check_drift(repo_root: Path, version: str) -> list[str]:
     return problems
 
 
+def pinned_uv_version(repo_root: Path) -> str | None:
+    """The uv version pyproject.toml ships to users, or None if unpinned."""
+    text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    found = re.search(r'(?m)^\s*"uv==([^"]+)"', text)
+    return found.group(1) if found else None
+
+
+def verify_uv_version(repo_root: Path, uv: Path | None) -> str:
+    """Refuse a uv that is not the pinned one.  Returns its version.
+
+    Not a formality: uv rewrites uv.lock in its own dialect, so an older uv
+    quietly normalises 156 lines (registry URLs gained a trailing slash between
+    0.12 and 0.13) and `uv lock --check` keeps answering "needs to be updated"
+    for a tree that is perfectly consistent.  The pack then leaves behind a
+    diff nobody wrote, and the next pack's clean-tree gate refuses it.
+    """
+    pin = pinned_uv_version(repo_root)
+    if uv is None:
+        return "skipped (uv not found)"
+    run = subprocess.run([str(uv), "--version"], capture_output=True, text=True)
+    have = (run.stdout or "").split()[:2]
+    version = have[1] if len(have) == 2 else "unknown"
+    if pin and version != pin:
+        die(
+            f"ERROR: {uv} is uv {version}, but pyproject.toml pins uv=={pin}.\n"
+            "  A mismatched uv rewrites uv.lock in its own dialect, so the pack\n"
+            "  would leave a diff nobody wrote and the next run would refuse a\n"
+            "  dirty tree.  Install the pinned uv in .tools/uv and re-run."
+        )
+    return version
+
+
 def find_uv(repo_root: Path) -> Path | None:
     """Locate uv: project-local install first (install.* puts it in .tools/uv)."""
     for rel in (".tools/uv/uv.exe", ".tools/uv/uv", ".tools/uv/bin/uv"):
@@ -1012,6 +1050,26 @@ def stamp_install_scripts(
     return fixed, pinned
 
 
+def copy_guide_doc(repo_root: Path, out_dir: Path) -> str | None:
+    """Put guide.md next to the installers in dist/, on top of the zip copy.
+
+    It is also an *upload artifact*, like install.ps1: the agent it serves has
+    not installed anything yet, so it fetches `/core/guide.md` and only then
+    runs the installer.  The zip carries the same bytes for the machine that
+    is already installed; both are read from this file at pack time.  Copied
+    byte for byte (newline="\\n" stays the packer's job, not the editor's).
+
+    Returns the basename written, or None when the file is missing.
+    """
+    src = repo_root / "guide.md"
+    if not src.exists():
+        print("  [skip] guide.md not found")
+        return None
+    (out_dir / "guide.md").write_text(
+        src.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    return "guide.md"
+
+
 def make_zip(file_list: list[tuple[Path, str]], zip_path: Path,
              date_time: tuple[int, int, int, int, int, int]) -> None:
     """Write the archive, choosing every field that would otherwise come from
@@ -1147,8 +1205,11 @@ def main() -> None:
             + "\n".join(f"  - {p}" for p in problems)
         )
 
-    # 3. make uv.lock agree with pyproject.toml
-    print(f"  lock:    {ensure_lock(repo_root, find_uv(repo_root))}")
+    # 3. make uv.lock agree with pyproject.toml — but only with the uv we ship,
+    #    because a different uv would rewrite the lock in a different dialect.
+    uv = find_uv(repo_root)
+    print(f"  uv:      {verify_uv_version(repo_root, uv)}")
+    print(f"  lock:    {ensure_lock(repo_root, uv)}")
 
     # 4. wipe dist/ so only this run's artifacts remain
     clean_dist(out_dir, repo_root)
@@ -1210,17 +1271,21 @@ def main() -> None:
         repo_root, version, out_dir, zip_sha256)
     print(f"  install: {' '.join(fixed)}")
     print(f"  pinned:  {' '.join(pinned)}")
+    # dist/ is the whole upload set: zip + stamped installers + the agent-facing
+    # contract.  guide.md rides in the zip too (it is what an installed agent
+    # re-reads); this copy is the one /core/guide.md serves before any install,
+    # and it is stamped by nothing - it is served as written.
+    copy_guide_doc(repo_root, out_dir)
 
     # 8. summary
     size_mb = zip_path.stat().st_size / 1024 / 1024
     print()
     print(f"Done! {size_mb:.1f} MB")
     print()
-    print(f"Upload to server:")
-    print(f"  core/{zip_path.name}")
-    for name in fixed + pinned:
-        print(f"  core/{name}")
-    print()
+    # One line, not an itemised list: the set is "everything in dist/", and a
+    # per-file printout is the one part of this output that goes stale the
+    # moment the upload set grows (guide.md was not in it yesterday).
+    print("Upload dist/* to server")
 
 def run_pack(entry=main) -> int:
     """Run ``entry``, turning an unexpected failure into one red line.

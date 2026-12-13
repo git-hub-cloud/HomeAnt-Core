@@ -15,7 +15,7 @@ AI Agent ──MCP Client──▶ Home Assistant (HomeAnt.local:8123)
 
 ## 安装
 
-一次性在线引导安装 —— 它把源码包解到 `~/homeant`、同步 venv，然后交给 `homeant start`：
+一次性在线引导安装 —— 它把 HomeAnt 装到 `~/homeant` 并同步 venv，然后交给 `homeant start`：
 
 ```powershell
 # Windows (PowerShell)
@@ -27,6 +27,11 @@ irm https://dl.homeant.cn/core/install.ps1 | iex
 curl -fsSL https://dl.homeant.cn/core/install.sh | sh
 ```
 
+要把安装交给 AI agent？给它这份契约而不是说明书：
+<https://dl.homeant.cn/core/guide.md>。它会自己在线安装（不 clone）、
+用 `homeant status --json` 自检，并按固定格式回报。同一份内容也会落在
+`~/homeant/guide.md`。
+
 之后一切都通过 `~/homeant` 里的 `homeant` 命令完成：
 
 | 平台 | 命令 |
@@ -34,7 +39,7 @@ curl -fsSL https://dl.homeant.cn/core/install.sh | sh
 | Windows | `.\homeant start` |
 | Linux / macOS | `./homeant start` |
 
-`homeant start` 会自动安装 `uv`（装在项目内 `.tools/uv/`，绝不装到全局）、运行 `uv sync`、部署配置文件并启动 Home Assistant。启动后的收尾工作是两道门禁 —— 小米 OAuth、MCP 配置 —— 未满足的门禁会停在当前环节，不会进入下一道。重新运行 `homeant start` 会重新检查全部环节，并从中断处继续。每次运行以 `SUCCESS` / `PENDING` / `FAIL` 之一结束；MCP 配置块位于最后那个 `SUCCESS` 块的开头，所以要复制的内容不会被刷过去。如果源码树不完整（缺 `core/` 或 `vendor/`），在线安装器会自动下载完整包并覆盖 —— 不需要手工初始化子模块，也没有额外步骤。
+`homeant start` 会自动安装 `uv`（装在项目内 `.tools/uv/`，绝不装到全局）、运行 `uv sync`、部署配置文件并启动 Home Assistant。启动后的收尾工作是两道门禁 —— 小米 OAuth、MCP 配置 —— 未满足的门禁会停在当前环节，不会进入下一道。重新运行 `homeant start` 会重新检查全部环节，并从中断处继续。每次运行以 `SUCCESS` / `PENDING` / `FAIL` 之一结束；MCP 配置块位于最后那个 `SUCCESS` 块的开头，所以要复制的内容不会被刷过去。如果已装的目录不完整（缺 `core/` 或 `vendor/`），在线安装器会补齐并覆盖 —— 不需要手工初始化子模块，也没有额外步骤。
 
 ## 常用命令
 
